@@ -90,6 +90,39 @@ SOURCE_KIND = "ai-service"
 #: 对端支持 op 7 的能力位（`H-272 §1`）。
 FEATURE_SOURCE_IDENTITY = "identity-source-kind"
 
+#: 对端 `PingRes.instanceId` 可信的能力位（实时库 1.9.441 起）。
+FEATURE_PING_INSTANCE_ID = "ping-instance-id"
+
+#: 读、写两口是不是同一台实时库（`C-205 §3.1`）—— 核对结果缓存多久（秒）。
+#: ★为什么要缓存：每次取通道都核一遍就是每次调用前多两次 Ping。错配是**配置错**，
+#:   不会自己好、也不会自己坏（改地址要重启本服务），一分钟复核一次足够。
+INSTANCE_CHECK_SEC = 60.0
+#: 任一口 Ping 不通时的缓存（秒）：短 —— 通了要尽快核上，不能让"还没核过"顶一分钟。
+INSTANCE_CHECK_RETRY_SEC = 5.0
+#: 核对用的 Ping 超时（秒）。★`GetInfo` / `/health` 会现场核，不能让一个黑洞地址拖住它们 15 秒。
+INSTANCE_PING_TIMEOUT_SEC = 3.0
+
+
+class InstanceMismatch(RuntimeError):
+    """读口与写口连的不是同一台实时库（`C-205 §3.1`）。
+
+    ★抛在**取通道**那一步，所以取数、写结论、推快照一律不做：输入取自 A、结论写进 B，
+      两边都不报错，平台还会按结论点所在的实例认错归属 —— 只能整个停下、把原话报出来。
+    ★调度把它和"连不上"同样处置：整拍跳过、不落坏值锚点（我方没取过数，无从断言）。
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class InstanceCheck:
+    """读写两口连着哪台实时库（`C-205 §3.2`，`GetInfo` 的 irtdb_* 与 `/health` 都取它）。"""
+    read_instance: str = ""
+    """读口最近一次 Ping 回的 instanceId。不知道（老引擎 / 连不上）为空 —— **别按空值猜**。"""
+    write_instance: str = ""
+    mismatch: bool = False
+    """True = 两边都报得出实例身份且不同。只有这一种才停算；老引擎、连不上都不判。"""
+    problem: str = ""
+    """问题原话（读写不是同一台、Ping 不通）；没有问题为空。"""
+
 # 类别族根（`EntityConfigPush.categoryRootId`，daqgate categoryRootSet 成员）。
 # hs 拼归属链**只认 17（通道）/ 15（连接）**（`ancestry.h`），故域当连接、绑定当通道
 # （`C-57`，2026-10-02 用户定「甲 + 族根 15/17」）。改它们就是改对外约定，要发函。
@@ -347,6 +380,19 @@ def _channel_options() -> list[tuple[str, object]]:
     ]
 
 
+def _brief(exc: BaseException) -> str:
+    """异常的一句话（进 `irtdb_problem` 给平台原样显示）。★gRPC 异常的 `str()` 是一大段调试串，不能直接给。"""
+    code = getattr(exc, "code", None)
+    if callable(code):
+        try:
+            details = exc.details() if callable(getattr(exc, "details", None)) else ""  # type: ignore[attr-defined]
+            name = getattr(code(), "name", str(code()))
+            return f"{name} {details}".strip()
+        except Exception:                       # noqa: BLE001
+            pass
+    return f"{type(exc).__name__}: {exc}"
+
+
 class HsClient:
     """对 hs 的**唯一**出口。骨架单进程持有它；串行化所有配置流。"""
 
@@ -356,14 +402,39 @@ class HsClient:
         self._write_ch: grpc.Channel | None = None
         self._push_lock = threading.Lock()   # 保证同一时刻只有一条 PushEntityConfigs
         self._last_degrade_log = 0.0
+        # 读写两口是否同一台实时库（`C-205 §3.1`）：最近一次核对结果与它的有效期（单调时刻）。
+        self._inst_lock = threading.Lock()
+        self._inst_check: InstanceCheck | None = None
+        self._inst_until = 0.0
+
+    @property
+    def read_addr(self) -> str:
+        return self._cfg.read_addr
+
+    @property
+    def write_addr(self) -> str:
+        """写口地址；未配写路径（地址或证书不全）为空 —— 与 `GetInfo.irtdb_write_addr` 同口径。"""
+        return self._cfg.write_addr if self._cfg.can_write() else ""
 
     # ── 通道 ──────────────────────────────────────────────────────────────
+    # ★取数据用的两个口（`_read_channel` / `_write_channel`）先过「读写是否同一台实时库」这道闸；
+    #   `_open_*` 是不过闸的原始通道，只给 Ping（核对本身、探活、能力位）用 —— 否则闸要靠自己开。
     def _read_channel(self) -> grpc.Channel:
+        self._guard_instance()
+        return self._open_read()
+
+    def _write_channel(self) -> grpc.Channel:
+        if not self._cfg.can_write():
+            raise RuntimeError("未配置写路径（need write_addr + ca/cert/key）")
+        self._guard_instance()
+        return self._open_write()
+
+    def _open_read(self) -> grpc.Channel:
         if self._read_ch is None:
             self._read_ch = grpc.insecure_channel(self._cfg.read_addr, options=_channel_options())
         return self._read_ch
 
-    def _write_channel(self) -> grpc.Channel:
+    def _open_write(self) -> grpc.Channel:
         if not self._cfg.can_write():
             raise RuntimeError("未配置写路径（need write_addr + ca/cert/key）")
         if self._write_ch is None:
@@ -381,6 +452,64 @@ class HsClient:
             if ch is not None:
                 ch.close()
         self._read_ch = self._write_ch = None
+        with self._inst_lock:
+            self._inst_check, self._inst_until = None, 0.0
+
+    # ── 读写两口是否同一台实时库（`C-205 §3.1`）────────────────────────────
+    def instance_check(self, *, force: bool = False) -> InstanceCheck:
+        """两口各 Ping 一次、比 `instanceId`。结果缓存 `INSTANCE_CHECK_SEC`（Ping 不通时 `…_RETRY_SEC`）。
+
+        ★只有「两边都有 `ping-instance-id` 能力位、都报得出 id、且不同」才判错配。
+          老引擎（任一边没有这一位）照旧运行、不做判断（`C-205 §3.1`）；Ping 不通也不判 ——
+          那一支本来就会在真正的调用上失败、走退避，这里只把原话记进 `problem`。
+        """
+        with self._inst_lock:
+            if not force and self._inst_check is not None and time.monotonic() < self._inst_until:
+                return self._inst_check
+            prev = self._inst_check
+            chk, ttl = self._probe_instances()
+            self._inst_check, self._inst_until = chk, time.monotonic() + ttl
+        if chk.mismatch and (prev is None or prev.problem != chk.problem):
+            logger.warning("%s", chk.problem)
+        elif prev is not None and prev.mismatch and not chk.mismatch:
+            logger.warning("读写两口已是同一台实时库（或已无法判定），恢复取数与写结论：%s",
+                           chk.problem or "无问题")
+        return chk
+
+    def _probe_instances(self) -> tuple[InstanceCheck, float]:
+        def ping(ch: grpc.Channel) -> str:
+            res = self._unary(ch, "Ping", hs.PingReq(), hs.PingRes, timeout=INSTANCE_PING_TIMEOUT_SEC)
+            # ★看能力位，不只看非空：没有这一位的引擎回的 instanceId 不作数（`C-205 §3.1`）。
+            return res.instanceId if FEATURE_PING_INSTANCE_ID in res.features else ""
+
+        r_addr = self._cfg.read_addr
+        try:
+            r_id = ping(self._open_read())
+        except Exception as exc:                # noqa: BLE001 —— 探不到 ≠ 错配
+            return (InstanceCheck(problem=f"读口 {r_addr} Ping 不通：{_brief(exc)}"),
+                    INSTANCE_CHECK_RETRY_SEC)
+        if not self._cfg.can_write():
+            return InstanceCheck(read_instance=r_id), INSTANCE_CHECK_SEC
+        w_addr = self._cfg.write_addr
+        try:
+            w_id = ping(self._open_write())
+        except Exception as exc:                # noqa: BLE001
+            return (InstanceCheck(read_instance=r_id,
+                                  problem=f"写口 {w_addr} Ping 不通：{_brief(exc)}"),
+                    INSTANCE_CHECK_RETRY_SEC)
+        if r_id and w_id and r_id != w_id:
+            return (InstanceCheck(
+                read_instance=r_id, write_instance=w_id, mismatch=True,
+                problem=(f"读口 {r_addr} 和写口 {w_addr} 不是同一台实时库"
+                         f"（读口实例 {r_id}，写口实例 {w_id}）—— 不取数、不写结论，"
+                         "请把 AII_HS_READ / AII_HS_WRITE 指到同一台实时库")),
+                    INSTANCE_CHECK_SEC)
+        return InstanceCheck(read_instance=r_id, write_instance=w_id), INSTANCE_CHECK_SEC
+
+    def _guard_instance(self) -> None:
+        chk = self.instance_check()
+        if chk.mismatch:
+            raise InstanceMismatch(chk.problem)
 
     # ── 调用 ──────────────────────────────────────────────────────────────
     @staticmethod
@@ -407,7 +536,8 @@ class HsClient:
 
     def ping(self) -> hs.PingRes:
         """探活。★受限连接**不能**用 `GetServerStatus`（那是全量门，必被拒），用 `Ping`。"""
-        ch = self._write_channel() if self._cfg.can_write() else self._read_channel()
+        # ★走不过闸的原始通道：探活与能力位要在错配时照样答得上（错配是要报出来的，不是要藏起来的）。
+        ch = self._open_write() if self._cfg.can_write() else self._open_read()
         return self._unary(ch, "Ping", hs.PingReq(), hs.PingRes)
 
     def features(self) -> frozenset[str]:
@@ -560,6 +690,10 @@ class HsClient:
         now = time.monotonic()
         if now - self._last_degrade_log >= RETRY_INTERVAL_SEC - 0.5:
             self._last_degrade_log = now
+            if isinstance(exc, InstanceMismatch):
+                # ★不是"不可用"：两口都通，只是连到了两台库上。说成不可用，现场会去查网络。
+                logger.warning("停算（%s）：%s", what, exc)
+                return
             logger.warning("实时库不可用（%s）：%s；%.0fs 后重试。"
                            "此期间结论不回流，平台侧看不到 AI 结果。",
                            what, exc, RETRY_INTERVAL_SEC)

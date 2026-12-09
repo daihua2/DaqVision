@@ -146,6 +146,9 @@ class _Handler(BaseHTTPRequestHandler):
             "snapshot": _snapshot_state(c),
             # ★推成了不等于登记上了：授权满额时被拒的点照样算进 accepted、值照样写得进（`H-294`、`H-290`）。
             "registration": _registration_state(c),
+            # ★连着哪台实时库、读写两口是不是同一台（AICloud C-205 §3.1）。错配时本服务不取数、不写结论，
+            #   这一格的 problem 就是原话 —— 与 GetInfo 的 irtdb_* 同一份核对结果。
+            "irtdb": _irtdb_state(c),
         })
 
     def _download(self, root: Path, rel: str, what: str):
@@ -227,6 +230,16 @@ def _registration_state(c) -> dict | str:
     }
 
 
+def _irtdb_state(c) -> dict | None:
+    """读写口地址、读口实例标识、问题原话。没接 hs 客户端 ⇒ None（如实说"这一格没有"）。"""
+    hs = c.get("hs_client")
+    if hs is None:
+        return None
+    chk = hs.instance_check()
+    return {"readAddr": hs.read_addr, "writeAddr": hs.write_addr,
+            "instanceId": chk.read_instance, "problem": chk.problem}
+
+
 def _snapshot_state(c) -> str:
     """健康口里那一格。★**只说得出"多久以前推过一次"**，说不出"当前引擎实例手上有没有"。
 
@@ -256,7 +269,7 @@ def _snapshot_state(c) -> str:
 def make_server(listen: str, *, guid: str, version: str, domains, artifacts_dir: Path,
                 can_write: bool, reports_dir: Path | None = None,
                 events=None, importer=None, scheduler=None,
-                registration=None) -> ThreadingHTTPServer:
+                registration=None, hs_client=None) -> ThreadingHTTPServer:
     host, _, port = listen.rpartition(":")
     artifacts_dir = Path(artifacts_dir)
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -267,7 +280,7 @@ def make_server(listen: str, *, guid: str, version: str, domains, artifacts_dir:
         "guid": guid, "version": version, "domains": domains,
         "artifacts_dir": artifacts_dir, "reports_dir": reports_dir,
         "can_write": can_write, "events": events, "importer": importer,
-        "scheduler": scheduler, "registration": registration,
+        "scheduler": scheduler, "registration": registration, "hs_client": hs_client,
     }})
     srv = ThreadingHTTPServer((host or "127.0.0.1", int(port)), handler)
     srv.daemon_threads = True

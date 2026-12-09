@@ -31,7 +31,7 @@ from . import structbind
 logger = logging.getLogger(__name__)
 
 SERVICE = "aiintegration.AIIntegrationService"
-PROTO_VERSION = "1.20"
+PROTO_VERSION = "1.21"
 
 
 def _ts(dt: datetime) -> object:
@@ -131,6 +131,14 @@ class ApiService(WorkbenchApiMixin):
                                     # ★1.10：两套编号的对照。看结论那一侧拿到的是数值码，
                                     #   没有这一格，「按 is_fault 区分不是设备故障」在那个界面上落不了地。
                                     status_code=q.to_status_code())
+        # 1.21：本服务连着的实时库（AICloud C-205 §3.2）。★现场核（缓存约 1 分钟），不报启动时的旧值 ——
+        #   实例标识随实时库重启而变，平台每次显示 AI 服务页都会重取。
+        if self._hs is not None:
+            chk = self._hs.instance_check()
+            reply.irtdb_read_addr = self._hs.read_addr
+            reply.irtdb_write_addr = self._hs.write_addr
+            reply.irtdb_instance_id = chk.read_instance
+            reply.irtdb_problem = chk.problem
         return reply
 
     def ListDomains(self, request, context):

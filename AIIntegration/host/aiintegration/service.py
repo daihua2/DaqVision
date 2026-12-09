@@ -289,6 +289,7 @@ class Service:
             reports_dir=cfg.data_dir / "reports", can_write=can_write, events=events,
             scheduler=sched,      # /health 的 snapshot 那一格要问它（AICloud C-27 §3.2）
             registration=registration,
+            hs_client=client,     # /health 的 irtdb 那一格（AICloud C-205 §3.1）
             # 外部工件导入：只在本进程里写工作台库（"唯一写者"前提），命令行工具只是 HTTP 客户端。
             importer=ArtifactImporter(workbench=workbench, domains=domains,
                                       artifacts_dir=cfg.data_dir / "artifacts"))

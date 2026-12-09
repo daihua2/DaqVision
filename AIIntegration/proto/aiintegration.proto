@@ -120,6 +120,20 @@ message InfoReply {
   // ★质量码字典（1.9，贵方 C-45 §3.6 请求，我方定为**骨架级全局表**）。
   //   放这里而不是每个域回一份：质量码是骨架定义的、不随域变，前端取一次缓存即可。
   repeated QualityCodeInfo quality_codes = 7;
+
+  // ── 1.21 本服务连着的实时库（贵方 `C-205 §3.2`：平台多实例，一台 AI 服务归一个实例）──
+  // 平台 Ping 自己管着的各实例，与 `irtdb_instance_id` 对上即知本服务归哪个实例；新装、没有绑定的也认得出。
+  // ★`GetInfo` 时**现场核**（结果缓存约 1 分钟），不是启动时记下的旧值：实例标识随实时库重启而变。
+  string irtdb_read_addr   = 8;   // 读口地址，即 AII_HS_READ 的值
+  string irtdb_write_addr  = 9;   // 写口地址，即 AII_HS_WRITE 的值；未配写路径（地址或证书不全）为空
+  // 读口最近一次 Ping 回的 instanceId。★空 = 不知道（老引擎没有 `ping-instance-id` 能力位，或读口 Ping 不通）——
+  //   别按空值猜归属；Ping 不通时原因在 `irtdb_problem`。
+  string irtdb_instance_id = 10;
+  // 问题原话，平台原样显示；没有问题为空。两类：
+  //   ① 读写两口不是同一台实时库（两边都报得出实例标识且不同）—— 此时本服务**不取数、不写结论**；
+  //   ② 读口或写口 Ping 不通。
+  // 任一边是老引擎（没有能力位）时不判 ①，照旧运行（`C-205 §3.1`）。
+  string irtdb_problem     = 11;
 }
 
 // 一个质量码的自述。★`is_fault` 那一位是本表存在的理由 ——
