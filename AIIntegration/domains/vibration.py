@@ -327,7 +327,7 @@ class Vibration(Domain):
 
     key = "vibration"
     display = "低频采集AI振动诊断"
-    version = "1.4.1"   # 1.4.1（2026-10-15）：删去已作废参数 machineGroup 的声明 —— 平台全环境已不再下发（C-108），再带即按未声明拒存。1.4.0（2026-10-14）：分组改由本模块推出 —— 新增参数 shaftHeightMm，电机按轴中心高分组、缺则按功率并警示；machineGroup 作废不采用；新增结论「机器分组」「分组依据」（C-103、C-104）。1.3.1（2026-10-14）：扩展型式 rotaryPD，回转容积式压缩机 / 风机判无适用标准（AI-109）。1.3.0（2026-10-12）：按标准判级 —— 只取径向判区、不在国标范围不出烈度区并警示、低速警示可能判轻（定案 §1.5.2）；适用与否与分组由本模块按设备类别 / 功率 / 转速判（§1.5.3）；无标准时可用自定门槛（§1.5.4）；自定门槛不填时 ≤15 kW 且无专门标准的按 GB/T 41850.1 附录 C 下端判（§1.5.4，10-13）；设备类型改为 ISO 14224 类别 + 型式，接机组推出的联接设备与泵安装环境（§1.5.5，C-94，10-13）；扩展类 servoMotor 判级同电动机并警示变工况（C-98，10-13）；10-13 已部署
+    version = "1.4.2"   # 1.4.2（2026-12-10）：客户看得到的两处不写算法名 —— 「启用故障分类」说明与分类器的算法名改为「AI 故障分类」（C-166）；已存模型的算法名不随之变。1.4.1（2026-10-15）：删去已作废参数 machineGroup 的声明 —— 平台全环境已不再下发（C-108），再带即按未声明拒存。1.4.0（2026-10-14）：分组改由本模块推出 —— 新增参数 shaftHeightMm，电机按轴中心高分组、缺则按功率并警示；machineGroup 作废不采用；新增结论「机器分组」「分组依据」（C-103、C-104）。1.3.1（2026-10-14）：扩展型式 rotaryPD，回转容积式压缩机 / 风机判无适用标准（AI-109）。1.3.0（2026-10-12）：按标准判级 —— 只取径向判区、不在国标范围不出烈度区并警示、低速警示可能判轻（定案 §1.5.2）；适用与否与分组由本模块按设备类别 / 功率 / 转速判（§1.5.3）；无标准时可用自定门槛（§1.5.4）；自定门槛不填时 ≤15 kW 且无专门标准的按 GB/T 41850.1 附录 C 下端判（§1.5.4，10-13）；设备类型改为 ISO 14224 类别 + 型式，接机组推出的联接设备与泵安装环境（§1.5.5，C-94，10-13）；扩展类 servoMotor 判级同电动机并警示变工况（C-98，10-13）；10-13 已部署
 
     # ── 声明 ──────────────────────────────────────────────────────────────
     def declare(self) -> Declaration:
@@ -485,7 +485,7 @@ class Vibration(Domain):
                     key=P_CLASSIFY, display="启用故障分类", value_type="enum",
                     choices=("true", "false"), choice_displays=("启用", "不启用"),
                     required=False, level="position", blank_meaning="not_evaluated",
-                    description="13 标量随机森林，按人标的类别（如不平衡 / 不对中 / 松动）给出最像哪一类。"
+                    description="AI 故障分类模型（13 项振动特征），按人标的类别（如不平衡 / 不对中 / 松动）给出最像哪一类。"
                                 "须先用多类标注样本训练分类器并启用。结果只作参考、不影响检测状态。留空即不启用"),
             ),
             outputs=(
@@ -1554,6 +1554,8 @@ def _qty_deviation(chans: dict, frame: Frame, qty: str, t: datetime) -> tuple[Fi
 
 #: 分类器格式。**存进工件里**：格式一变，老工件要能被认出来而不是被误读。
 CLASSIFIER_FORMAT = "vibration_classifier/rf@1"
+#: 分类器的算法名：经平台显示在模型列表 / 训练记录里，也拼进模型文件名。★客户看得到，不写具体算法名（C-166：属商业机密）。
+CLASSIFIER_ALGO_DISPLAY = "AI 故障分类（13 项特征）"
 
 #: 每类至少几帧、几条样本（§0.7）。★至少 2 条样本：一条进训练、一条进留出集，否则这一类根本没被验过。
 MIN_CLASS_FRAMES = 10
@@ -1665,7 +1667,7 @@ def _train_classifier(dataset: Dataset, report: ProgressSink) -> TrainedArtifact
     blob = json.dumps(model, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     report.report(1.0, "完成")
     return TrainedArtifact(
-        blob=blob, algo="随机森林（13 标量）", kind="classifier", suffix=".json",
+        blob=blob, algo=CLASSIFIER_ALGO_DISPLAY, kind="classifier", suffix=".json",
         # ★留出集上的准确率，不是训练集自测（v5 那 71 个 1.0 就是自测出来的）。
         accuracy=metrics["accuracy"], feature_count=len(feats),
         meta={"format": CLASSIFIER_FORMAT, "labels": json.dumps(labels, ensure_ascii=False),

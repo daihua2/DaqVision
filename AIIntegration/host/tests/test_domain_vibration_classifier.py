@@ -120,6 +120,14 @@ class TestTraining(unittest.TestCase):
         # 与安装脚本同一把尺子：声明了第三方依赖，现场缺包时整个振动域都不铺（定案 2.4）
         self.assertEqual(parse_requires(DOMAINS_DIR / "vibration.py"), ())
 
+    def test_客户看得到的地方不写算法名(self):
+        # C-166：AICloud 用户的规矩，算法名属商业机密。声明里的显示名 / 说明 / 选项，与模型的算法名、
+        # 拼进去的文件名（经 ListArtifacts 的 path 回给平台）都会显示给客户。代码注释与文档不在此列。
+        from aiintegration.trainer import _safe
+        shown = " ".join((repr(self.d.declare()), self.trained.algo, _safe(self.trained.algo))).lower()
+        for name in ("随机森林", "森林", "randomforest", "random forest", "forest", "决策树", "xgboost"):
+            self.assertNotIn(name, shown)
+
 
 class TestTrainingRefuses(unittest.TestCase):
     def setUp(self):
