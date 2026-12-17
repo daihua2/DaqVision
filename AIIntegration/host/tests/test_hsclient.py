@@ -342,20 +342,27 @@ class TestStatusAlarm(unittest.TestCase):
                 for i in a.State.States]
         self.assertEqual(rows, [("attention", "attention", "attention", "注意", 300),
                                 ("warning", "warning", "warning", "警告", 600),
-                                ("danger", "danger", "danger", "危险", 800)])
+                                ("danger", "danger", "danger", "危险", 800),
+                                ("stopped", "stopped", "stopped", "停机", 300)])  # C-216
         self.assertEqual(a.State.NRLabel, "正常", "空着则界面恢复那一行没有文字（H-282 §3）")
         self.assertFalse(a.HasField("Limit"), "两支都给实时库判 NC、不求值")
 
-    def test_正常与停机不点名(self):
+    def test_正常不点名(self):
         keys = {i.StateKey for i in build_status_alarm(self.VIB).State.States}
-        self.assertFalse(keys & {"normal", "stopped"}, "点名正常 = 正常运行变成一条持续报警")
+        self.assertNotIn("normal", keys, "点名正常 = 正常运行变成一条持续报警")
 
     def test_只列本域会出的档(self):
         a = build_status_alarm(("normal", "warning", "danger"))
         self.assertEqual([i.StateKey for i in a.State.States], ["warning", "danger"])
 
     def test_一档都不出就不配(self):
-        self.assertIsNone(build_status_alarm(("normal", "stopped")))
+        self.assertIsNone(build_status_alarm(("normal",)))
+
+    def test_只有正常与停机_只配停机一行(self):
+        """C-216:停机要报警(严重度 300,同「注意」)。"""
+        a = build_status_alarm(("normal", "stopped"))
+        self.assertEqual([(i.StateKey, i.StateLabel, i.StateSeverity) for i in a.State.States],
+                         [("stopped", "停机", 300)])
 
     def test_去抖0不写_非0照写(self):
         self.assertFalse(build_status_alarm(self.VIB).State.HasField("OnDelaySec"))

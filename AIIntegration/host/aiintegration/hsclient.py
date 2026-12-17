@@ -64,7 +64,7 @@ from .hsproto import daqcontract_pb2 as daq
 from .hsproto import historystore_pb2 as hs
 from .pointmap import PointRow, container_name
 from .quality import Quality
-from .types import STATUS_ATTENTION, STATUS_DANGER, STATUS_WARNING, Finding
+from .types import STATUS_ATTENTION, STATUS_DANGER, STATUS_STOPPED, STATUS_WARNING, Finding
 
 logger = logging.getLogger(__name__)
 
@@ -131,12 +131,14 @@ CATEGORY_LINK = 15      # 域
 CATEGORY_CHANNEL = 17   # 绑定
 
 #: 检测状态点的报警行：(词表词, 显示, 严重度)。严重度用实时库现成量表（OPC UA 1~1000），`AI-74 §4` 定；
-#: 「正常」「停机」不点名 ⇒ 不命中即 NR（`H-282 §3`：只打一条日志、不进事件流）。
+#: 「停机」也报（`C-216`，AICloud 用户 12-18 定：进停机报一条、停着一直挂、开机恢复，严重度 300 同「注意」）；
+#: 只有「正常」不点名 ⇒ 不命中即 NR（`H-282 §3`：只打一条日志、不进事件流）。
 #: ★词表是契约（1.13），所有模块共用这一张表 —— 不是替模块发明语义。改严重度就是改对外约定，要发函。
 STATUS_ALARM_ROWS: tuple[tuple[str, str, int], ...] = (
     (STATUS_ATTENTION, "注意", 300),     # Warn
     (STATUS_WARNING, "警告", 600),       # MeAlarm
     (STATUS_DANGER, "危险", 800),        # HiAlarm
+    (STATUS_STOPPED, "停机", 300),       # Warn(C-216)
 )
 #: 恢复态显示文本。空着的话界面上恢复那一行没有文字（`H-282 §3`）。
 STATUS_ALARM_NR_LABEL = "正常"
