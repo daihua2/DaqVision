@@ -1771,3 +1771,18 @@ AICloud `C-72`：按 `AI-76 §5.1` 在 khb 上实跑采基线（标注 UTC 06:41
 - **18:37:39 投 `AI-130`** 完工；MQTT 知会 hs、daqgate：`AI-125` 所说我方对 D-319 第 5 步的前提（1.20 + 第 0 步上现场）已满足。
 - 回滚 `rollback-0d2e57c.sh` 只退代码（备份里没有的新增文件删掉）；不新增点 ⇒ 不进待确认删除；平台若已存带字段号的绑定须先函告 AICloud。
 - 现场备份 `*-20261210-deploy0d2e57c` 与暂存 `/root/aii-stage-20261210/` 经用户同意（「清回滚备份」）**20:40:30 已清**，服务未受影响 ⇒ **现场无回滚备份，下次部署前必须先备份**。
+
+## 40. 部署记录：C-216「停机」报警行上现场（2026-12-18 本地，用户授权；本节时刻均为 UTC）
+
+改动见 `AI-131 §1`（`c6cca26`）：`STATUS_ALARM_ROWS` 加 `(stopped, "停机", 300)`，检测状态点只有「正常」不点名。起因是 hs `H-393` 的 B 类停机点，AICloud 用户 12-18 定停机要报警。
+
+- 用户选「hs 改代码，部署前再问我」→「先征询 AICloud 时刻再部署」；AICloud MQTT 回「现在即可部署」（北京时间 03:49:58）。
+- 投放 `c6cca26`：换 20 个文件，即 `hsclient.py`、`test_hsclient.py`，加 18 个文件只改换行符（12-10 部署把它们带成了 CRLF，用户定「顺手改回 LF」）。依赖不动。
+  暂存 `/root/aii-stage-20261218/`，含 `new/`、试跑副本 `try/`、`replace.list`、`dryrun.sh`、`deploy-` / `rollback-c6cca26.sh`。
+- 试跑：暂存副本 + 现场 venv 全量 1056 条全过（跳过 120）。
+- `deploy-c6cca26.sh`（备份标签 `20261218-deployc6cca26`：`host.bak-` / `domains.bak-` / `data/backup-`，数据在停服后备份）**19:50:22.359 停服 → 19:50:28.169 起服**，约 5.8 秒。
+- 投后：`version=0.1.0+src20261217T195028Z`，`/health` ok，`writePath` ready，`problem` 空，读写两口 instanceId 相同；快照 1050 点、51 父实体、50 点带报警配置；`NRestarts=0`，0 条 ERROR；投放哈希一致；现场带 CR 的文件 0 个。
+  实时库当前 26 行「stopped sev=300」。40 个检测状态点当前值是 stopped 26 / normal 10 / warning 3 / danger 1，stopped 的点全部已挂报警。`H-393` 的 31 个用的是 12-17 数据，期间有 5 个恢复运行。
+- MQTT 告 AICloud（`hs-20261218035716-05f0`），**投 `AI-131`** 完工。
+- 回滚 `rollback-c6cca26.sh` 只退代码；不新增点，所以不进待确认删除。
+- 现场备份 `*-20261218-deployc6cca26` 与暂存 `/root/aii-stage-20261218/` **留着**，清理待用户点头。
