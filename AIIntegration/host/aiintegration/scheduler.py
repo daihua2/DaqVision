@@ -30,7 +30,7 @@ from .bindings import Binding, BindingStore
 from .domains import LoadedDomain
 from .fetch import Fetcher
 from .hsclient import HsClient, SnapshotExtras, build_status_alarm
-from .pointmap import PointMap, default_point_name
+from .pointmap import PointMap, PointRow, default_point_name
 from .runner import has_any_sample, run_domain
 from .types import ROLE_STATUS, Finding
 
@@ -132,7 +132,9 @@ class Scheduler:
         #   ★这条规矩是我方自己写下的（`hsclient` 模块头 ③：SNAPSHOT_BEGIN…END 之间断流 =
         #   半份快照被丢弃，**重连必须重推全量**），却没在这里兑现。网关侧（ProtocolGate
         #   entitystream.go）每次建立订阅都重走一遍全量，所以它那两段点重启后原数回来了。
-        self._resnap_lock = threading.Lock()
+        #   ★可重入：`_republish_snapshot` 拿着它调 `ensure_points`。「读点表 → 推 → 记下推了什么」
+        #   必须在同一把锁里，否则先读的旧表可能后推上去，把新加的点删掉。
+        self._resnap_lock = threading.RLock()
         self._need_resnapshot = False
         #: 上次见到的对端**实例身份**（`PingRes.instanceId`，实时库 1.9.441 起）。
         #  ★这才是精确判据：引擎重启即换实例 ⇒ 我方的快照失效 ⇒ 必须重推。
@@ -143,31 +145,51 @@ class Scheduler:
         #    推送成功只证明"推的那一刻对端收了"，证明不了"现在这个实例手上还有"。
         #    C-32 实测：点定义已丢的两分钟里，那一格一直报 accepted，**在说假话**。
         self._last_snapshot_mono: float | None = None
+        #: 最近一次**成功推送**的内容（点行、说明与报警）。None = 没推过。
+        self._pushed: tuple[list[PointRow], SnapshotExtras] | None = None
 
     # ── 点表 ──────────────────────────────────────────────────────────────
-    def ensure_points(self) -> int:
+    def ensure_points(self, *, only_if_changed: bool = False) -> int:
         """为所有（启用的）绑定 × 该域声明的输出，确保结论点存在，然后**推一份全量快照**。
+
+        `only_if_changed`：内容（点、名称、说明、报警）与上次推成的一样就不推。给绑定变更那条路用 ——
+        平台每 10 分钟自动改一轮节拍 / 窗长，那两格不进快照，照推就是一轮几遍 1340 个点的空转（hs 12-30 实测）。
 
         ★快照必须全量：`SNAPSHOT_END` 是原子提交，本轮未出现的旧实体一律删除。
           所以这里推的是 `PointMap.all()`，不是"这次新增的那些"。
         """
-        for b in self._bindings.list(only_enabled=True):
-            loaded = self._domains.get(b.domain)
-            if loaded is None:
-                logger.warning("绑定 %s/%s 指向未装载的域，已跳过", b.domain, b.binding)
-                continue
-            for o in loaded.declaration.outputs:
-                self._points.ensure(
-                    b.domain, b.binding, o.key,
-                    name=default_point_name(b.domain, b.binding, o.key),
-                    unit=o.unit, value_type=o.value_type)
-        rows = self._points.all()
-        self._client.push_snapshot(rows, extras=self._snapshot_extras())
-        self._last_snapshot_mono = time.monotonic()
-        if self._registration is not None:
-            # ★推成了也不等于登记上了：授权满额时被拒的点照样算进 accepted（`H-294 §1`）。
-            self._registration.refresh(rows)
-        return len(rows)
+        with self._resnap_lock:
+            for b in self._bindings.list(only_enabled=True):
+                loaded = self._domains.get(b.domain)
+                if loaded is None:
+                    logger.warning("绑定 %s/%s 指向未装载的域，已跳过", b.domain, b.binding)
+                    continue
+                for o in loaded.declaration.outputs:
+                    self._points.ensure(
+                        b.domain, b.binding, o.key,
+                        name=default_point_name(b.domain, b.binding, o.key),
+                        unit=o.unit, value_type=o.value_type)
+            rows = self._points.all()
+            extras = self._snapshot_extras()
+            if only_if_changed and self._pushed == (rows, extras) and not self._has_unregistered():
+                return len(rows)
+            self._need_resnapshot = False       # ★推之前清：推的这一会儿里别的线程又置上的，不能被抹掉
+            try:
+                self._client.push_snapshot(rows, extras=extras)
+            except Exception:
+                # ★没推成：对端可能只收到半份（丢弃），也可能收全了只是回执没到 —— 两种分不出来，下一轮必须重推。
+                self._need_resnapshot = True
+                raise
+            self._pushed = (rows, extras)
+            self._last_snapshot_mono = time.monotonic()
+            if self._registration is not None:
+                # ★推成了也不等于登记上了：授权满额时被拒的点照样算进 accepted（`H-294 §1`）。
+                self._registration.refresh(rows)
+            return len(rows)
+
+    def _has_unregistered(self) -> bool:
+        """上次核对有结论点没登记上（授权满额）⇒ 内容没变也要推：扩容后改一下绑定就该登记上，不必等兜底周期。"""
+        return self._registration is not None and bool(self._registration.view.unregistered)
 
     def _snapshot_extras(self) -> SnapshotExtras:
         """说明与报警配置（契约 1.15）。按**绑定表里现有的**绑定算，启用与否都算 ——
@@ -291,14 +313,10 @@ class Scheduler:
         loaded = self._domains.get(b.domain)
         if loaded is None:
             return None
-        if key not in self._last_tick and self._states is not None:
-            t = self._states.get_last_tick(b.domain, b.binding)     # 本服务自己停过的那段也补
-            if t is not None:
-                self._last_tick[key] = t
-                self._lapsed.add(key)
+        last = self._last_done(key)
         if key not in self._lapsed:
             return None
-        gap = catchup.missed(self._last_tick.get(key), tick, b.interval_sec)
+        gap = catchup.missed(last, tick, b.interval_sec)
         if gap is None or not self._catchup.supported():
             return None
         if b.missing_required([i.role for i in loaded.declaration.inputs if i.required and i.kind == "point"]):
@@ -308,6 +326,27 @@ class Scheduler:
         self._catchup.run_held(b, gap, lambda: aligned_tick(datetime.now(timezone.utc), b.interval_sec),
                                lambda t: self._mark_tick(b, t))
         return None
+
+    def _last_done(self, key: tuple[str, str]) -> datetime | None:
+        """算到哪一拍了。本服务刚起来就从库里取（自己停过的那段也补）。"""
+        if key not in self._last_tick and self._states is not None:
+            t = self._states.get_last_tick(*key)
+            if t is not None:
+                self._last_tick[key] = t
+                self._lapsed.add(key)
+        return self._last_tick.get(key)
+
+    def _is_new_tick(self, b: Binding, tick: datetime, now: datetime) -> bool:
+        """这一拍该不该算：**晚于**算过的最后一拍才算。
+
+        ★不能只判「与上次不同」：节拍改大（170 → 310 秒）时按新节拍取整会退到算过的时刻之前，
+          于是拿更早的窗再算一遍、结论时刻倒回，有跨帧状态的还会多计（hs 12-30 实测）。
+        ★服务重启也按这条：同一拍已经算过就等下一拍，不重算。
+        ★例外：上次那拍比现在还晚一个节拍以上 = 系统时钟被往回拨过。这时照算，
+          否则这条绑定要一直停到时钟追上来，而且没有任何报错。
+        """
+        last = self._last_done((b.domain, b.binding))
+        return last is None or tick > last or last - now > timedelta(seconds=b.interval_sec)
 
     def _mark_tick(self, b: Binding, tick: datetime) -> None:
         """记下算到哪一拍（落库：服务重启后还知道从哪儿起补）。"""
@@ -333,12 +372,13 @@ class Scheduler:
             try:
                 # ★重推全量快照要排在这一拍之前(AICloud C-27):顺序反了的话,
                 #   那一拍的值会落在"引擎还不认识这个点"的窗口里。
-                # ★两个触发:① 断连过(写失败);② **到周期**——后者才是主力,
-                #   因为实时库重启时写入根本不会失败(C-32 实测)。
+                # ★三个触发:① 上次没推成,或断过而对端报不出实例身份;② 对端换了实例;③ 到周期。
+                #   不能只靠①:实时库重启时写入根本不会失败(C-32 实测)。
                 if self._need_resnapshot or self._peer_changed() or self._resnapshot_due():
                     self._republish_snapshot()
-                tick = aligned_tick(datetime.now(timezone.utc), b.interval_sec)
-                if self._last_tick.get((domain, binding)) != tick:
+                now = datetime.now(timezone.utc)
+                tick = aligned_tick(now, b.interval_sec)
+                if self._is_new_tick(b, tick, now):
                     gap = self._catch_up(b, tick)
                     # 有跨帧状态的补算要停一会儿：补完再看现在轮到哪一拍（补到的是它的前一拍）
                     tick = max(tick, aligned_tick(datetime.now(timezone.utc), b.interval_sec))
@@ -350,9 +390,13 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001
                 # ★hs 不可用这一支:**整拍跳过、不落锚点** —— 我方连取没取到数都不知道,
                 #   落锚点等于替上游断言"这段没数据"。
-                # ★并标记"下次通了要重推快照":连接断过,对端可能已经是**另一个引擎实例**,
-                #   它手上没有我方这份快照。宁可多推一次(全量快照是幂等的),不可少推。
-                self._need_resnapshot = True
+                # ★断过之后对端可能已经是**另一个引擎实例**,手上没有我方这份快照。报得出实例身份的,
+                #   下一轮 `_peer_changed` 会比出来,没换就不推 —— 单次调用超时不等于换了实例:
+                #   12-30 实时库所在盘被压满,46 次超时引出 119 次整份重推,越忙越推。
+                #   报不出(老引擎 / 还没问到过)的分不清,宁可多推一次,不可少推。
+                #   推送本身失败的由 `ensure_points` 自己记下要重推。
+                if not self._peer_instance:
+                    self._need_resnapshot = True
                 self._lapsed.add((domain, binding))
                 self._client.log_degraded(f"调度 {domain}/{binding}", exc)
                 backoff = min(MAX_BACKOFF_SEC, backoff * 2 if backoff else 5.0)
@@ -370,8 +414,7 @@ class Scheduler:
                 return                      # 别的线程刚推过
             why = ("断而复连" if self._need_resnapshot
                    else "对端换了实例" if self._peer_changed() else "到周期")
-            n = self.ensure_points()        # 抛出 ⇒ 标志不清,外层退避后重来
-            self._need_resnapshot = False
+            n = self.ensure_points()        # 抛出 ⇒ 标志又置上,外层退避后重来
             try:                                # 推成了才认下新实例身份
                 # ★**空串也要认下**，不能 `or 旧值` 兜回去：那样引擎一旦从新版**回退**到老版
                 #   （有 id → 空串），旧 id 会一直留着，`_peer_changed` 从此**每拍都判变、每拍都推**。
@@ -447,7 +490,7 @@ class Scheduler:
 
     # ── 与绑定表同步 ──────────────────────────────────────────────────────
     def sync(self) -> int:
-        """建点 + 推快照 + 为**还没有线程**的启用绑定起线程。返回在跑的绑定数。
+        """建点 + 推快照（内容变了才推）+ 为**还没有线程**的启用绑定起线程。返回在跑的绑定数。
 
         ★启动时调一次，**每次绑定变更后也要调** —— 否则运行期新加的绑定既不会建点、
           也不会有线程跑它，界面上看着配好了、实际一拍都不走。
@@ -459,7 +502,10 @@ class Scheduler:
         with self._sync_lock:
             if self._stop.is_set():
                 return 0
-            self.ensure_points()
+            self.ensure_points(only_if_changed=True)
+            if self._need_resnapshot or self._peer_changed() or self._resnapshot_due():
+                # 内容没变也得推的那几种。平时由调度线程兜，但一条启用的绑定都没有时没有线程。
+                self._republish_snapshot()
             self._warn_stateless_once()
             for b in self._bindings.list(only_enabled=True):
                 key = (b.domain, b.binding)
