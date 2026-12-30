@@ -1,4 +1,4 @@
-"""模块 5「AI 变频器（VFD）运行监测」的回归（需要 numpy / onnxruntime / onnx）。
+"""模块 5「变频器故障预测模型」的回归（需要 numpy / onnxruntime / onnx）。
 
 ★同模块 4：不用真模型，在测试里现造 ONNX。本域的模型有**三个头**
 （6 类分类 / 当前严重度 / 未来严重度 ×3），造的模型让输出可控且**与输入有关**，
@@ -99,9 +99,9 @@ class VfdBase(unittest.TestCase):
     def setUpClass(cls):
         from aiintegration.domains import discover
         loaded, failed = discover(DOMAINS_DIR)
-        bad = [(p, e) for p, e in failed if p.name == "vfd_health.py"]
+        bad = [(p, e) for p, e in failed if p.name == "vfd_prediction.py"]
         assert not bad, f"VFD 域装载失败：{bad}"
-        cls.loaded = {d.key: d for d in loaded}["vfd_health"]
+        cls.loaded = {d.key: d for d in loaded}["vfd_prediction"]
 
     def setUp(self):
         self.dom = type(self.loaded.instance)()
@@ -133,7 +133,7 @@ class VfdBase(unittest.TestCase):
             arts["model"] = self.art()
         elif isinstance(artifact, ArtifactBlob):
             arts["model"] = artifact
-        return Frame(domain="vfd_health", binding="vfd1",
+        return Frame(domain="vfd_prediction", binding="vfd1",
                      t_start=T_END - timedelta(seconds=120), t_end=T_END,
                      channels=channels, artifacts=arts)
 
@@ -167,7 +167,7 @@ class TestDeclare(VfdBase):
     def test_能力位与依赖自述(self):
         from aiintegration.domaindeps import parse_requires
         self.assertEqual(self.dom.capabilities(), {"infer", "artifact"})
-        self.assertEqual(set(parse_requires(DOMAINS_DIR / "vfd_health.py")),
+        self.assertEqual(set(parse_requires(DOMAINS_DIR / "vfd_prediction.py")),
                          {"numpy", "onnxruntime"})
 
 
@@ -259,6 +259,49 @@ def _two_head_model():
     return model.SerializeToString()
 
 
+class TestStatusAndHeadline(VfdBase):
+    """2026-12-23（AICloud docs/31A）：检测状态照原项目严重度阶段；主要结论；进线电压单位 kV；判据摘要带各类概率。"""
+
+    def test_检测状态按原项目严重度阶段分四档(self):
+        from aiintegration.types import STATUS_ATTENTION, STATUS_DANGER, STATUS_NORMAL, STATUS_WARNING
+        # 测试模型：当前严重度 = sigmoid(L1L2 均值)
+        for x, want in ((-3.0, STATUS_NORMAL), (-1.0, STATUS_ATTENTION), (0.0, STATUS_WARNING), (3.0, STATUS_DANGER)):
+            got = self.out(self.frame(values={"vin_l1l2": x}))
+            self.assertEqual(got["status"].value, want, f"L1L2={x} 严重度 {got['severity'].value}")
+
+    def test_分界值本身归上一档(self):
+        import sys
+        status_of = sys.modules[self.dom.__class__.__module__].status_of
+        self.assertEqual(status_of(0.149), "normal")
+        self.assertEqual(status_of(0.15), "attention")
+        self.assertEqual(status_of(0.40), "warning")
+        self.assertEqual(status_of(0.70), "danger")
+
+    def test_给不出结论时检测状态同落坏码(self):
+        from aiintegration.quality import Quality
+        got = self.out(self.frame(artifact=None))
+        self.assertIs(got["status"].quality, Quality.MODEL_NOT_LOADED)
+        self.assertIsNone(got["status"].value)
+
+    def test_声明_检测状态与主要结论(self):
+        from aiintegration.types import ROLE_STATUS
+        outs = {o.key: o for o in self.dom.declare().outputs}
+        self.assertEqual(outs["status"].role, ROLE_STATUS)
+        self.assertEqual([k for k, o in outs.items() if o.headline],
+                         ["fault_type", "confidence", "severity", "severity_120s"])
+
+    def test_进线电压单位是kV(self):
+        ins = {i.role: i for i in self.dom.declare().inputs}
+        for r in ("vin_l1l2", "vin_l2l3", "vin_l3l1"):
+            self.assertEqual(ins[r].unit, "kV")
+
+    def test_判据摘要写出各类概率(self):
+        got = self.out(self.frame(values={"vin_l2l3": 9.0}))
+        probs = json.loads(got["evidence"].value)["各类概率"]
+        self.assertTrue(probs.startswith("冷却系统退化 "), probs)
+        self.assertEqual(probs.count("、"), 5)
+
+
 class TestInfer(VfdBase):
     def test_正常出七条结论(self):
         from aiintegration.quality import Quality
@@ -314,7 +357,7 @@ class TestInfer(VfdBase):
         for h in (30, 60, 120):
             self.assertIs(got[f"severity_{h}s"].quality, Quality.MODEL_NOT_LOADED)
             self.assertIsNone(got[f"severity_{h}s"].value)
-        self.assertIs(got["evidence"].quality, Quality.OK)
+        self.assertIs(got["evidence"].quality, Quality.MODEL_NOT_LOADED)
         self.assertIn("不拿默认模型顶", got["evidence"].value)
 
     def test_点数不足不补数(self):
@@ -334,6 +377,7 @@ class TestInfer(VfdBase):
         got = self.out(self.frame(drop=ROLES))
         self.assertIs(got["fault_type"].quality, Quality.NO_INPUT)
         self.assertIn("一个点都没接", got["evidence"].value)
+        self.assertIs(got["evidence"].quality, Quality.NO_INPUT, "没数时判据摘要也不许是 OK（骨架硬规则）")
 
     def test_缺一路也不算(self):
         from aiintegration.quality import Quality

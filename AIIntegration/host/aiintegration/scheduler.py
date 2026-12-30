@@ -13,6 +13,7 @@
 
   · **hs 不可用**（连不上/超时）—— 这一轮**整个跳过**，退避后重试。
     此时**不落锚点**：我方连"取没取到数"都不知道，落锚点等于替上游断言"这段没数据"。
+    漏掉的节拍恢复后按历史补算（`catchup`）。
   · **模块算不出来** —— 由 `runner` 代落坏值锚点（见那边模块头）。**照常回流**。
 """
 
@@ -24,12 +25,13 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import catchup
 from .bindings import Binding, BindingStore
 from .domains import LoadedDomain
 from .fetch import Fetcher
 from .hsclient import HsClient, SnapshotExtras, build_status_alarm
 from .pointmap import PointMap, default_point_name
-from .runner import run_domain
+from .runner import has_any_sample, run_domain
 from .types import ROLE_STATUS, Finding
 
 logger = logging.getLogger(__name__)
@@ -115,6 +117,12 @@ class Scheduler:
         self._stop = threading.Event()
         self._threads: dict[tuple[str, str], threading.Thread] = {}
         self._last_tick: dict[tuple[str, str], datetime] = {}
+        # 停机补算：漏掉的节拍恢复后补上（`catchup` 模块头）。
+        #: 断过（写 / 取失败，或本服务刚起来）的绑定。★只有断过的才补：算得比节拍慢的绑定平时就会漏拍，
+        #   那是忙不过来，再补只会更忙。
+        self._lapsed: set[tuple[str, str]] = set()
+        self._catchup = catchup.CatchUp(client=client, fetcher=fetcher, compute=self._compute_missed,
+                                        stop=self._stop)
         self._sync_lock = threading.Lock()
         # ★「写路径断而复连 ⇒ 必须重推全量快照」的标志（AICloud C-27）。
         #   由来：实时库 1.9.437→1.9.438 升级重启后，12 个结论点的**点定义**从实体流里没了
@@ -230,10 +238,31 @@ class Scheduler:
             logger.warning("绑定 %s/%s 缺必填角色 %s，本拍不推理", b.domain, b.binding, missing)
             return []
 
+        items, findings = self._compute(b, loaded, tick)
+        try:
+            if items:
+                self._client.post_vqt(items)
+        except Exception:
+            if getattr(loaded.declaration, "stateful", False) and self._states is not None \
+                    and self._catchup.known_supported:
+                # ★状态已经算进这一拍了，重来就会多计：结论留着等实时库回来再写，节拍照样往前走。
+                self._mark_tick(b, tick)
+                self._catchup.write_later(b, items, catchup.Gap(tick, tick))
+            raise
+        self._mark_tick(b, tick)
+        return findings
+
+    def _compute(self, b: Binding, loaded: LoadedDomain, tick: datetime, *,
+                 missed: bool = False) -> tuple[list[tuple[int, Finding]] | None, list[Finding]]:
+        """算一拍，回（要写的结论，全部结论）。`missed` = 补算漏掉的节拍：该跳过时第一项回 None。"""
         # ★推理路径**带上当前启用的工件**；训练路径不带（拿旧模型当输入 = 模型喂自己）。
         arts = self._artifacts.for_binding(b.domain, b.binding) if self._artifacts else {}
+        if missed and catchup.created_after(arts, tick):
+            return None, []
         end = tick - timedelta(seconds=STRUCT_RIGHT_MARGIN_SEC) if b.field_roles else tick
         frame = self._fetcher.fetch(b, end, artifacts=arts)    # hs 不可用会抛，调用方按退避处置
+        if missed and not has_any_sample(frame):
+            return None, []
         result = run_domain(loaded, frame, states=self._states)
 
         items: list[tuple[int, Finding]] = []
@@ -249,11 +278,45 @@ class Scheduler:
                 logger.info("为新结论 %s/%s/%s 补建了点 localId=%d",
                             b.domain, b.binding, f.key, lid)
             items.append((lid, f))
+        return items, result.findings
 
-        if items:
-            self._client.post_vqt(items)
+    # ── 停机补算（`catchup`）──────────────────────────────────────────────
+    def _compute_missed(self, b: Binding, tick: datetime) -> list[tuple[int, Finding]] | None:
+        loaded = self._domains.get(b.domain)
+        return None if loaded is None else self._compute(b, loaded, tick, missed=True)[0]
+
+    def _catch_up(self, b: Binding, tick: datetime) -> catchup.Gap | None:
+        """跑这一拍之前：漏了节拍就补。有跨帧状态的当场补完；没有的回空档，等这一拍写成了再交后台。"""
+        key = (b.domain, b.binding)
+        loaded = self._domains.get(b.domain)
+        if loaded is None:
+            return None
+        if key not in self._last_tick and self._states is not None:
+            t = self._states.get_last_tick(b.domain, b.binding)     # 本服务自己停过的那段也补
+            if t is not None:
+                self._last_tick[key] = t
+                self._lapsed.add(key)
+        if key not in self._lapsed:
+            return None
+        gap = catchup.missed(self._last_tick.get(key), tick, b.interval_sec)
+        if gap is None or not self._catchup.supported():
+            return None
+        if b.missing_required([i.role for i in loaded.declaration.inputs if i.required and i.kind == "point"]):
+            return None
+        if not getattr(loaded.declaration, "stateful", False) or self._states is None:
+            return gap
+        self._catchup.run_held(b, gap, lambda: aligned_tick(datetime.now(timezone.utc), b.interval_sec),
+                               lambda t: self._mark_tick(b, t))
+        return None
+
+    def _mark_tick(self, b: Binding, tick: datetime) -> None:
+        """记下算到哪一拍（落库：服务重启后还知道从哪儿起补）。"""
         self._last_tick[(b.domain, b.binding)] = tick
-        return result.findings
+        if self._states is not None:
+            try:
+                self._states.put_last_tick(b.domain, b.binding, tick)
+            except Exception as exc:  # noqa: BLE001 —— 记不下只影响重启后的补算，不该毁掉这一拍
+                logger.warning("%s/%s 算到哪一拍没记下（重启后那段不补）：%s", b.domain, b.binding, exc)
 
     # ── 循环 ──────────────────────────────────────────────────────────────
     def _loop(self, domain: str, binding: str) -> None:
@@ -263,6 +326,9 @@ class Scheduler:
             if b is None or not b.enabled:
                 # 绑定被删/停用 —— 本线程退出。**不删已经写进去的结论点**（见 BindingStore.delete）。
                 logger.info("绑定 %s/%s 已停用，调度线程退出", domain, binding)
+                self._last_tick.pop((domain, binding), None)    # 停用那段不算漏，再启用时不补
+                if self._states is not None:
+                    self._states.clear_last_tick(domain, binding)
                 return
             try:
                 # ★重推全量快照要排在这一拍之前(AICloud C-27):顺序反了的话,
@@ -273,7 +339,13 @@ class Scheduler:
                     self._republish_snapshot()
                 tick = aligned_tick(datetime.now(timezone.utc), b.interval_sec)
                 if self._last_tick.get((domain, binding)) != tick:
+                    gap = self._catch_up(b, tick)
+                    # 有跨帧状态的补算要停一会儿：补完再看现在轮到哪一拍（补到的是它的前一拍）
+                    tick = max(tick, aligned_tick(datetime.now(timezone.utc), b.interval_sec))
                     self.run_once(b, tick)
+                    if gap is not None:
+                        self._catchup.submit(b, gap)
+                    self._lapsed.discard((domain, binding))
                 backoff = 0.0
             except Exception as exc:  # noqa: BLE001
                 # ★hs 不可用这一支:**整拍跳过、不落锚点** —— 我方连取没取到数都不知道,
@@ -281,6 +353,7 @@ class Scheduler:
                 # ★并标记"下次通了要重推快照":连接断过,对端可能已经是**另一个引擎实例**,
                 #   它手上没有我方这份快照。宁可多推一次(全量快照是幂等的),不可少推。
                 self._need_resnapshot = True
+                self._lapsed.add((domain, binding))
                 self._client.log_degraded(f"调度 {domain}/{binding}", exc)
                 backoff = min(MAX_BACKOFF_SEC, backoff * 2 if backoff else 5.0)
             self._stop.wait(backoff if backoff else min(b.interval_sec / 4, 5.0))

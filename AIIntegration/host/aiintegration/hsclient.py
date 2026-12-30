@@ -368,6 +368,34 @@ def build_vqt(local_id: int, finding: Finding) -> daq.VQT:
     return v
 
 
+# ── 补历史的消息 ──────────────────────────────────────────────────────────
+
+def _backfill_messages():
+    """`HistoryBackfillReq / Res`（historystore.proto，H-396）。
+
+    ★本仓 vendor 的契约还是 2026-10-10 那版，没有这两个消息；整份更新牵动全部生成物，留给下次 `regen.sh`。
+      这里放在**独立的描述池**里按字段号另建一份：线上字节相同（内嵌消息在线上就是一段 bytes），
+      下次更新契约时不会撞名，到时改用生成物、删掉本函数即可。
+    """
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+    F = descriptor_pb2.FieldDescriptorProto
+    fd = descriptor_pb2.FileDescriptorProto(name="aii_backfill.proto", package="AiiBackfill", syntax="proto3")
+    for name, fields in (
+            ("Req", (("vqts", 1, F.TYPE_BYTES), ("reason", 2, F.TYPE_STRING))),
+            ("Res", (("status", 1, F.TYPE_BYTES), ("accepted", 2, F.TYPE_UINT64),
+                     ("skipped", 3, F.TYPE_UINT64), ("tooNew", 4, F.TYPE_UINT64)))):
+        m = fd.message_type.add(name=name)
+        for fname, num, typ in fields:
+            m.field.add(name=fname, number=num, type=typ, label=F.LABEL_OPTIONAL)
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(fd) if not hasattr(pool, "AddSerializedFile") else pool.AddSerializedFile(fd.SerializeToString())
+    get = getattr(message_factory, "GetMessageClass", None) or message_factory.MessageFactory(pool).GetPrototype
+    return tuple(get(pool.FindMessageTypeByName(f"AiiBackfill.{n}")) for n in ("Req", "Res"))
+
+
+_BackfillReq, _BackfillRes = _backfill_messages()
+
+
 # ── 连接 ──────────────────────────────────────────────────────────────────
 
 def _channel_options() -> list[tuple[str, object]]:
@@ -661,6 +689,21 @@ class HsClient:
         """写结论。`items` 是 `(localId, Finding)` 对。"""
         vqts = daq.VQTs(VQTs=[build_vqt(lid, f) for lid, f in items])
         return self._unary(self._write_channel(), "PostVQT", vqts, daq.Status, timeout=timeout)
+
+    def post_backfill(self, items: list[tuple[int, Finding]], reason: str,
+                      timeout: float = 30.0) -> tuple[int, int, int]:
+        """把过去时刻的结论补进实时库（`PostHistoryBackfill`，能力位 `history-backfill`，H-396 / H-401）。
+
+        只补空档：该时刻已有值的跳过；晚于该点最新样本的不收。不进报警、不改当前值。一批至多 20000 条。
+        返回 (补进, 已有, 太新)；实时库拒收时抛。
+        """
+        vqts = daq.VQTs(VQTs=[build_vqt(lid, f) for lid, f in items])
+        req = _BackfillReq(vqts=vqts.SerializeToString(), reason=reason)
+        res = self._unary(self._write_channel(), "PostHistoryBackfill", req, _BackfillRes, timeout=timeout)
+        st = daq.Status.FromString(res.status)
+        if st.Code < 0:
+            raise RuntimeError(f"实时库拒收补写（{st.Code}）：{st.Message}")
+        return res.accepted, res.skipped, res.tooNew
 
     def check_point_quota(self, *, new_count: int = 0, local_ids: list[int] | tuple[int, ...] = (),
                           timeout: float = 10.0) -> hs.CheckPointQuotaRes | None:

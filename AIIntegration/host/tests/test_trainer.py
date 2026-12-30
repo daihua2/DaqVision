@@ -583,31 +583,31 @@ class TestDataOrigin(TrainerBase):
 
 
 class TestVibrationBaselineEndToEnd(TrainerBase):
-    """★`C-72` 原样场景：真的 `vibration` 域，按 `AI-76 §5.1` 标**一段**正常运行就要能采成基线。
+    """★`C-72` 原样场景：真的 `vibration_prediction` 域，按 `AI-76 §5.1` 标**一段**正常运行就要能采成基线。
     原先一条样本只算一帧，这里会落「基线样本不足 …… 实际只有 1 帧」。"""
 
     def setUp(self):
         super().setUp()
         from aiintegration.domains import discover
         loaded, failed = discover(Path(__file__).resolve().parents[2] / "domains")
-        vib = {d.key: d for d in loaded}.get("vibration")
+        vib = {d.key: d for d in loaded}.get("vibration_prediction")
         if vib is None:
-            self.skipTest(f"vibration 域装不上：{failed}")
-        self.domains["vibration"] = vib
-        self.bindings.put(Binding("vibration", "khb", {"x_vel": 810, "y_vel": 814, "z_vel": 818},
+            self.skipTest(f"vibration_prediction 域装不上：{failed}")
+        self.domains["vibration_prediction"] = vib
+        self.bindings.put(Binding("vibration_prediction", "khb", {"x_vel": 810, "y_vel": 814, "z_vel": 818},
                                   params={"algorithms": "baseline", "axialAxis": "z"}))
 
     def _bake(self, minutes):
-        ds = self.wb.put_dataset(domain="vibration", name=f"采基线 {minutes} 分钟")
-        a = self.wb.put_annotation(domain="vibration", binding="khb", label="正常",
+        ds = self.wb.put_dataset(domain="vibration_prediction", name=f"采基线 {minutes} 分钟")
+        a = self.wb.put_annotation(domain="vibration_prediction", binding="khb", label="正常",
                                    t_from=T0, t_to=T0 + timedelta(minutes=minutes))
         self.wb.add_samples(ds, [a])
-        return self.run_one(self.tr.submit(domain="vibration", dataset_id=ds, binding="khb"))
+        return self.run_one(self.tr.submit(domain="vibration_prediction", dataset_id=ds, binding="khb"))
 
     def test_标一段五分钟采成基线(self):
         job = self._bake(5)
         self.assertEqual(job.status, JOB_READY, job.message)
-        art = {x.id: x for x in self.wb.list_artifacts(domain="vibration").items}[job.artifact_id]
+        art = {x.id: x for x in self.wb.list_artifacts(domain="vibration_prediction").items}[job.artifact_id]
         self.assertEqual(art.kind, "baseline")
         self.assertEqual(json.loads(art.meta_json)["frame_count"], "5")
         self.assertFalse(art.active, "采成也不自动启用（C-69 §1）")

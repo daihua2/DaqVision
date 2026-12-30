@@ -41,6 +41,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from .domainrename import rename_in
+
 logger = logging.getLogger(__name__)
 
 #: localId 起始号。留出低位段给将来可能的骨架自用点（自指标之类）。
@@ -213,6 +215,17 @@ class PointMap:
             for p in pairs:
                 self._ensure_containers(p["domain"], p["binding"])
             self._conn.commit()
+
+    def rename_domain(self, old: str, new: str) -> int:
+        """模块改了标识：点与上级实体改到新标识下，**localId 不动**（见 `domainrename`）。返回改了几行。"""
+        with self._lock, self._conn:
+            n = rename_in(self._conn, old, new)
+            # 点名带标识前缀。停用的点不会再走 ensure，这里一并改，免得同一个模块两种点名。
+            self._conn.execute(
+                "UPDATE points SET name = ? || substr(name, ?) WHERE domain=? AND substr(name, 1, ?) = ?",
+                (container_name(new) + ".", len(container_name(old)) + 2, new,
+                 len(container_name(old)) + 1, container_name(old) + "."))
+            return n
 
     # ── 停用 ──────────────────────────────────────────────────────────────
     def retire(self, domain: str, binding: str) -> list[int]:

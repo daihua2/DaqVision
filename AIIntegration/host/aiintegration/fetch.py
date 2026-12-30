@@ -36,6 +36,14 @@ from .types import Frame, Sample, StructSample
 logger = logging.getLogger(__name__)
 
 
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while n > 0x7F:
+        out.append(n & 0x7F | 0x80)
+        n >>= 7
+    return bytes(out + bytes([n]))
+
+
 def vqt_to_sample(v: daq.VQT) -> Sample:
     """VQT → Sample。**质量与时刻原样搬**，值按 oneof 取。"""
     which = v.WhichOneof("Value")
@@ -133,6 +141,39 @@ class Fetcher:
                      # 当前启用的工件（推理路径才给；**训练路径不给** —— 训的时候拿旧模型
                      # 当输入，就成了模型喂自己，漂了也看不出来）。
                      artifacts=dict(artifacts or {}))
+
+    def count(self, b: Binding, start: datetime, end: datetime) -> int:
+        """各路输入在 `[start, end]` 里一共有多少个样本（停机补算判网关补传到齐没有）。
+
+        结构值点按字段数：整条的计数实时库不答（契约 `HisDataPointReq.field`）。
+        """
+        req = hs.HisDataQueryReq()
+        req.hisReq.method = hs.kCount
+        req.hisReq.begTime.FromDatetime(start)
+        req.hisReq.endTime.FromDatetime(end)
+        req.hisReq.intervalSeconds = max(1.0, (end - start).total_seconds())
+        seen: dict[int, str] = {}
+        for role, gid in b.roles.items():
+            seen.setdefault(gid, b.fields.get(role, ""))
+        if not seen:
+            return 0
+        for gid, name in seen.items():
+            pt = req.pointsReq.add(id=gid)
+            if name:
+                # `field` = 4（能力位 struct-field-query）：本仓 vendor 的契约还没有这一格，按线上格式带过去；
+                # 下次 regen 之后改成 `add(id=gid, field=name)`。
+                raw = name.encode("utf-8")
+                pt.MergeFromString(b"\x22" + _varint(len(raw)) + raw)
+        res = self._client._unary(              # noqa: SLF001
+            self._client._read_channel(), "QueryHistory", req, hs.VQTArrayRes, timeout=30.0)
+        total = 0
+        for arr in res.VQTs:
+            for v in arr.VQTs:
+                which = v.WhichOneof("Value")
+                n = getattr(v, which) if which else 0
+                if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0:
+                    total += int(n)
+        return total
 
     # ── 逐条 ──────────────────────────────────────────────────────────────
     def _scalar(self, b: Binding, role: str, v: daq.VQT) -> Sample:

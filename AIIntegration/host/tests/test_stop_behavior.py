@@ -102,8 +102,8 @@ class StopBehaviorBase(unittest.TestCase):
 
 
 class TestVibration(StopBehaviorBase):
-    """低频采集AI振动诊断，两种算法都启用（`STOPPED_PARAMS`），所以全部结论都在比对范围内。"""
-    key = "vibration"
+    """振动故障预测模型（低频），两种算法都启用（`STOPPED_PARAMS`），所以全部结论都在比对范围内。"""
+    key = "vibration_prediction"
 
     def test_停机时各结论点与stop_behavior逐条对得上(self):
         self.check()
@@ -133,13 +133,13 @@ class TestOneSensor(unittest.TestCase):
     平台按「量 + 轴」对角色、按台账键带参数。"""
 
     def test_只有一组三轴且各带量与轴(self):
-        ins = _load("vibration").declaration.inputs
+        ins = _load("vibration_prediction").declaration.inputs
         self.assertFalse([i.role for i in ins if i.group], "不该再有成组的角色")
         vel = {i.axis: i.role for i in ins if i.quantity == "velocity"}
         self.assertEqual(vel, {"x": "x_vel", "y": "y_vel", "z": "z_vel"})
 
     def test_轴向参数照平台台账键与归属(self):
-        s = {p.key: p for p in _load("vibration").declaration.params}["axialAxis"]
+        s = {p.key: p for p in _load("vibration_prediction").declaration.params}["axialAxis"]
         self.assertEqual((s.choices, s.level), (("x", "y", "z"), "sensor"))
 
 
@@ -147,7 +147,7 @@ class TestStopThresholdSelfDescription(unittest.TestCase):
     """`stop_threshold` 的三件自述（C-45 §3.2/§3.3）。"""
 
     def test_无缺省留空不评且下限为正(self):
-        p = {x.key: x for x in _load("vibration").declaration.params}["stop_threshold"]
+        p = {x.key: x for x in _load("vibration_prediction").declaration.params}["stop_threshold"]
         self.assertFalse(p.has_default, "★界面会据此替它预置一个值 —— 那会静默停止诊断")
         self.assertEqual(p.default, "")
         self.assertEqual(p.blank_meaning, "not_evaluated")

@@ -123,7 +123,7 @@ class TestNoTrustedInput(unittest.TestCase):
 class TestRealDomainsAlreadyComply(unittest.TestCase):
     def test_振动模块在无数据时本就守规(self):
         loaded, failed = discover(DOMAINS_DIR)
-        for name in ("vibration",):
+        for name in ("vibration_prediction",):
             mine = [(p, e) for p, e in failed if p.name == f"{name}.py"]
             assert not mine, mine
             vib = {d.key: d for d in loaded}[name]

@@ -1,4 +1,4 @@
-"""低频采集AI振动诊断（`vibration`）—— 合并带来的东西（2026-10-05 用户定把模块 1、2 合成一个）。
+"""振动故障预测模型（低频）（`vibration`）—— 合并带来的东西（2026-10-05 用户定把模块 1、2 合成一个）。
 
 两部分各自的判据在 `test_domain_vibration_classic.py` / `test_domain_vibration_selftrained.py`。这里钉：
 1. **启用算法**必填、无缺省；没填整组落 `CONFIG_INCOMPLETE`，不猜；
@@ -35,13 +35,13 @@ BOTH = {"algorithms": "both", "ratedPowerKw": "50", "supportClass": "rigid",
 
 def _load():
     loaded, failed = discover(DOMAINS_DIR)
-    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration.py"]
-    assert not mine, f"低频采集AI振动诊断装载失败：{mine}"
-    return {d.key: d for d in loaded}["vibration"]
+    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration_prediction.py"]
+    assert not mine, f"振动故障预测模型（低频）装载失败：{mine}"
+    return {d.key: d for d in loaded}["vibration_prediction"]
 
 
 def _frame(params, **vals):
-    return Frame(domain="vibration", binding="dev1",
+    return Frame(domain="vibration_prediction", binding="dev1",
                  t_start=T0 - timedelta(seconds=60), t_end=T0,
                  channels={k: [Sample(t=T0, value=v, quality=Quality.OK)] for k, v in vals.items()},
                  params=dict(params))
@@ -50,7 +50,7 @@ def _frame(params, **vals):
 def _baseline(d, params, values):
     items = tuple(LabeledFrame(frame=_frame(params, x_vel=v), label="正常", sample_id=i + 1)
                   for i, v in enumerate(values))
-    art = d.train(Dataset(domain="vibration", binding="dev1", name="基线", items=items), ProgressSink())
+    art = d.train(Dataset(domain="vibration_prediction", binding="dev1", name="基线", items=items), ProgressSink())
     return ArtifactBlob(id=1, kind=art.kind, name="基线", blob=art.blob, meta=dict(art.meta))
 
 
@@ -63,7 +63,7 @@ class TestDeclaration(unittest.TestCase):
         self.d = _load()
 
     def test_名字与能力(self):
-        self.assertEqual(self.d.instance.display, "低频采集AI振动诊断")
+        self.assertEqual(self.d.instance.display, "振动故障预测模型（低频）")
         self.assertEqual(self.d.caps, frozenset({"infer", "train"}))
         self.assertEqual(self.d.declaration.requires_artifacts, ("baseline", "classifier"), "可能要的全集")
 
@@ -122,9 +122,9 @@ class TestRequiredArtifacts(unittest.TestCase):
             store = BindingStore(Path(tmp) / "b.db")
             try:
                 svc = ApiService(guid="g", version="0", logstore=LogStore(capacity=10),
-                                 domains={"vibration": _load()}, bindings=store)
+                                 domains={"vibration_prediction": _load()}, bindings=store)
                 for key, algos in (("a", "classic"), ("b", "both")):
-                    store.put(Binding("vibration", key, {"x_vel": 810}, params={"algorithms": algos}))
+                    store.put(Binding("vibration_prediction", key, {"x_vel": 810}, params={"algorithms": algos}))
                 got = {b.binding: list(b.requires_artifacts)
                        for b in svc.ListBindings(pb.ListBindingsRequest(), None).bindings}
                 self.assertEqual(got, {"a": [], "b": ["baseline"]})
@@ -137,14 +137,14 @@ class TestRequiredArtifacts(unittest.TestCase):
             store = BindingStore(Path(tmp) / "b.db")
             try:
                 svc = ApiService(guid="g", version="0", logstore=LogStore(capacity=10),
-                                 domains={"vibration": _load()}, bindings=store)
-                b = pb.Binding(domain="vibration", binding="s1", enabled=True,
+                                 domains={"vibration_prediction": _load()}, bindings=store)
+                b = pb.Binding(domain="vibration_prediction", binding="s1", enabled=True,
                                display_name="1#泵 驱动端", status_on_delay_sec=120)
                 b.roles["x_vel"] = 810
                 b.params["algorithms"] = "classic"
                 r = svc.PutBinding(pb.PutBindingRequest(binding=b), None)
                 self.assertTrue(r.ok, r.message)
-                got = store.get("vibration", "s1")
+                got = store.get("vibration_prediction", "s1")
                 self.assertEqual((got.display_name, got.status_on_delay_sec), ("1#泵 驱动端", 120))
             finally:
                 store.close()
@@ -160,7 +160,7 @@ class TestRequiredArtifacts(unittest.TestCase):
             def infer(self, frame):
                 return []
 
-            def required_artifacts(self, params):
+            def required_artifacts(self, params, roles):
                 return ("model",)
 
         dom = D()
@@ -330,7 +330,7 @@ class TestBaselineIsoCheck(unittest.TestCase):
         # 用户 2026-10-12 定按标准判区只取径向：轴向 z=5.0（若参与即 D 区）、径向 x=1.0 ⇒ 不拒采
         items = tuple(LabeledFrame(frame=_frame(BOTH, x_vel=1.0, z_vel=5.0), label="正常", sample_id=i + 1)
                       for i in range(5))
-        art = self.d.train(Dataset(domain="vibration", binding="dev1", name="基线", items=items), ProgressSink())
+        art = self.d.train(Dataset(domain="vibration_prediction", binding="dev1", name="基线", items=items), ProgressSink())
         self.assertIsNotNone(art)
 
     def test_拒采原因只说相对位置不写绝对时刻(self):
@@ -342,7 +342,7 @@ class TestBaselineIsoCheck(unittest.TestCase):
                 t_end=start + timedelta(minutes=k + 1)), label="正常", sample_id=7)
             for k, v in enumerate((1.0, 1.0, 3.0, 1.0, 1.0)))      # 第 3 窗落 C 区
         with self.assertRaises(ValueError) as cm:
-            self.d.train(Dataset(domain="vibration", binding="dev1", name="基线", items=items),
+            self.d.train(Dataset(domain="vibration_prediction", binding="dev1", name="基线", items=items),
                          ProgressSink())
         msg = str(cm.exception)
         self.assertIn("在该段开始后约 2 分钟那一窗", msg)

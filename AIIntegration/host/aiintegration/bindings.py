@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import dataorigin
+from .domainrename import rename_in
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,11 @@ class BindingStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def rename_domain(self, old: str, new: str) -> int:
+        """模块改了标识：本库存量改到新标识下（见 `domainrename`）。返回改了几行。"""
+        with self._lock, self._conn:
+            return rename_in(self._conn, old, new)
 
     def put(self, b: Binding, *, allow_no_roles: bool = False) -> None:
         """存绑定。

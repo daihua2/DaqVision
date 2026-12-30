@@ -139,7 +139,7 @@ class TestRealVisionDomainDeclaresDeps(unittest.TestCase):
 
     def test_振动模块零第三方依赖(self):
         # ★不用 skipTest：文件不在就该红 —— 拆分时旧名字被删，skip 会让这条悄悄失效。
-        for name in ("vibration.py",):
+        for name in ("vibration_prediction.py",):
             here = Path(__file__).resolve().parents[2] / "domains" / name
             self.assertTrue(here.is_file(), f"找不到 {name}")
             self.assertEqual(parse_requires(here), (), name)

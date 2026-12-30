@@ -1,4 +1,4 @@
-"""AI 变频器（VFD）运行监测 —— 15 路电气量判 6 类故障，并给当前与未来严重度。
+"""变频器故障预测模型 —— 15 路电气量判 6 类故障，并给当前与未来严重度。
 
 > 定案见 `AIIntegration/doc/诊断配置流程定案.md`「模块 5」（2026-09-17 用户定：
 > 采集点 15 个、1 Hz、每 10 秒取最近 60 秒、单一模型、无待定项）。
@@ -63,15 +63,18 @@ import onnxruntime as ort
 from aiintegration.domains import Domain
 from aiintegration.quality import Quality
 from aiintegration.types import (
+    ROLE_STATUS, STATUS_ATTENTION, STATUS_DANGER, STATUS_NORMAL, STATUS_WARNING,
     Declaration, Finding, Frame, InputSpec, OutputSpec,
 )
 
 #: 15 路电气量。★**名字与次序照搬原项目 `model.py` 的 `CHANNELS`**，显示名照搬 `report.py`。
+#: 进线电压单位是 **kV**（2026-12-23 更正，原写 V）：原训练集与 `scaler.json` 均值约 10，是 10 kV 级联型高压变频器。
+#: 只改声明、值不换算 —— 界面按声明显示单位，写 V 会让人以为接错了量程。
 CHANNELS: tuple[tuple[str, str, str], ...] = (
     # (role, 显示名, 单位)
-    ("vin_l1l2",           "L1L2 输入电压",      "V"),
-    ("vin_l2l3",           "L2L3 输入电压",      "V"),
-    ("vin_l3l1",           "L3L1 输入电压",      "V"),
+    ("vin_l1l2",           "L1L2 输入电压",      "kV"),
+    ("vin_l2l3",           "L2L3 输入电压",      "kV"),
+    ("vin_l3l1",           "L3L1 输入电压",      "kV"),
     ("iout_u",             "U 相输出电流",       "A"),
     ("iout_v",             "V 相输出电流",       "A"),
     ("iout_w",             "W 相输出电流",       "A"),
@@ -101,6 +104,19 @@ KNOWN_CLASSES: tuple[str, ...] = tuple(CLASS_DISPLAY)
 #: 未来严重度这三条的时间点（秒）。★次序即模型 `future_head` 的输出次序。
 HORIZONS: tuple[int, ...] = (30, 60, 120)
 
+#: 当前严重度 → 检测状态（契约 1.13 `role=status`，平台据此定设备档位、发状态报警）。
+#: ★分界照原项目 `VFD/app/backend/model.py` `ModelBundle.predict` 的阶段：< 0.15 normal、< 0.40 early、< 0.70 developing、其余 severe，
+#:   依次对正常 / 注意 / 警告 / 危险 —— 分界有出处，不是本域现编（2026-12-23，AICloud docs/31A）。
+STATUS_BOUNDS: tuple[tuple[float, str], ...] = ((0.15, STATUS_NORMAL), (0.40, STATUS_ATTENTION), (0.70, STATUS_WARNING))
+
+
+def status_of(severity: float) -> str:
+    for bound, status in STATUS_BOUNDS:
+        if severity < bound:
+            return status
+    return STATUS_DANGER
+
+
 #: 窗口跨度与模型期望长度的相对容差（同模块 4）。
 SPAN_TOLERANCE = 0.25
 
@@ -108,7 +124,7 @@ SPAN_TOLERANCE = 0.25
 class _VfdOnnx:
     """一个已经校验过的 VFD 模型。**构造即校验**。
 
-    ★与 `servo_health` 里那个类形状相似但**各写各的** —— 域之间互不 import
+    ★与 `servo_prediction` 里那个类形状相似但**各写各的** —— 域之间互不 import
       （分界文档的规矩）。两边的判据若要保持一致，靠用例钉，不靠共享代码。
     """
 
@@ -216,6 +232,7 @@ class _VfdOnnx:
         return {
             "cls": self.classes[i],
             "confidence": float(probs[i]),
+            "probs": {c: float(p) for c, p in zip(self.classes, probs)},
             "severity": float(cur[0]),
             "future": [float(v) for v in fut],
         }
@@ -268,12 +285,16 @@ def _softmax_if_needed(vec: "np.ndarray") -> "np.ndarray":
 
 
 class VfdHealth(Domain):
-    key = "vfd_health"
-    display = "AI 变频器（VFD）运行监测"
-    version = "1.0.0"
+    key = "vfd_prediction"
+    former_keys = ("vfd_health",)  # 2026-12-26 改名；存量数据由服务启动时就地改过来（domainrename）
+    display = "变频器故障预测模型"
+    #: 1.1.0（2026-12-23，AICloud docs/31A）：加「检测状态」、标主要结论、进线电压单位改 kV、判据摘要带各类概率
+    version = "1.1.1"
 
     #: 落坏码时要一起落的数值类结论。
     _NUMERIC = ("confidence", "severity") + tuple(f"severity_{h}s" for h in HORIZONS)
+    #: 落坏码时和故障类型一起落的（检测状态同样不能报正常）
+    _CODED = ("status", "fault_type")
 
     def __init__(self) -> None:
         self._models: dict[int, _VfdOnnx] = {}
@@ -284,16 +305,21 @@ class VfdHealth(Domain):
 
     def declare(self) -> Declaration:
         outs = [
-            OutputSpec(key="fault_type", display="故障类型", value_type="string",
+            OutputSpec(key="status", display="检测状态", value_type="string", role=ROLE_STATUS,
+                       description="按当前严重度，分界照原项目 model.py 的阶段：< 0.15 正常、< 0.4 注意（初期）、"
+                                   "< 0.7 警告（发展）、其余危险（严重）；给不出结论时落坏质量码，不报正常",
+                       choices=(STATUS_NORMAL, STATUS_ATTENTION, STATUS_WARNING, STATUS_DANGER),
+                       choice_displays=("正常", "注意", "警告", "危险")),
+            OutputSpec(key="fault_type", display="故障类型", value_type="string", headline=True,
                        description=" / ".join(CLASS_DISPLAY.values())),
-            OutputSpec(key="confidence", display="置信度", value_type="float",
+            OutputSpec(key="confidence", display="置信度", value_type="float", headline=True,
                        description="该类别的概率 0~1。★是模型的自评，不是可靠度"),
-            OutputSpec(key="severity", display="当前严重度", value_type="float",
+            OutputSpec(key="severity", display="当前严重度", value_type="float", headline=True,
                        description="0~1，模型直接给出"),
         ]
         for h in HORIZONS:
             outs.append(OutputSpec(
-                key=f"severity_{h}s", display=f"{h} 秒后严重度", value_type="float",
+                key=f"severity_{h}s", display=f"{h} 秒后严重度", value_type="float", headline=h == HORIZONS[-1],
                 description=f"0~1。★**模型给的**，不是本域拿当前值外推的 —— "
                             f"编出来的趋势最像真的"))
         outs.append(OutputSpec(key="evidence", display="判据摘要", value_type="string",
@@ -361,9 +387,11 @@ class VfdHealth(Domain):
             "工件": f"#{art.id} {art.name}" + (f"（{art.algo}）" if art.algo else ""),
             "窗口": f"{model.window_len} 点 @ {model.rate_hz:g} Hz ≈ {model.window_sec:.1f} 秒",
             "归一化": model.normalization,
-            "各类概率": "见模型",
+            "各类概率": "、".join(f"{CLASS_DISPLAY[c]} {p:.2f}" for c, p in
+                               sorted(out["probs"].items(), key=lambda kv: -kv[1])),
         }
         findings = [
+            Finding(key="status", value=status_of(out["severity"]), quality=Quality.OK, t=t),
             Finding(key="fault_type", value=CLASS_DISPLAY[out["cls"]],
                     quality=Quality.OK, t=t),
             Finding(key="confidence", value=round(out["confidence"], 4),
@@ -431,13 +459,14 @@ class VfdHealth(Domain):
         return np.asarray(cols, dtype=np.float32).T, ""
 
     def _none(self, t, quality: Quality, why: str) -> list[Finding]:
-        """一条都给不出时：故障类型与各数值全落同一个码，判据摘要说明原因。
+        """一条都给不出时：故障类型、各数值与判据摘要全落同一个码，判据摘要带上原因（坏质量也带值）。
 
-        ★判据摘要**是好质量**：它本身没算错，它说的就是"为什么没给"。
+        ★判据摘要不标好质量：骨架硬规则「整帧没有可信输入不许出 OK 结论」（runner）会把它改成坏质量并清空原因；
+          照 vibration_prediction 的 `_bad_all`，跟其它结论同一个码。
         """
-        out = [Finding(key="fault_type", value=None, quality=quality, t=t)]
+        out = [Finding(key=k, value=None, quality=quality, t=t) for k in self._CODED]
         out += [Finding(key=k, value=None, quality=quality, t=t) for k in self._NUMERIC]
-        out.append(Finding(key="evidence", value=why, quality=Quality.OK, t=t))
+        out.append(Finding(key="evidence", value=why, quality=quality, t=t))
         return out
 
 

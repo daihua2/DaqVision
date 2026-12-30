@@ -210,8 +210,8 @@ class ApiService(WorkbenchApiMixin):
             required = [i.role for i in loaded.declaration.inputs
                         if i.required and i.kind == "point"]
             out.missing_required.extend(b.missing_required(required))
-            # ★1.14：**本条绑定**要哪几类工件（按它的参数算；只启用经典的振动诊断不要基线）。
-            out.requires_artifacts.extend(loaded.required_artifacts(b.params))
+            # ★1.14：**本条绑定**要哪几类工件（按它的参数与绑了哪几路算；只启用经典的振动诊断不要基线）。
+            out.requires_artifacts.extend(loaded.required_artifacts(b.params, b.roles))
         return out
 
     def ListBindings(self, request, context):

@@ -29,6 +29,7 @@ from . import api, httpapi
 from .artifactcache import ActiveArtifacts
 from .bindings import BindingStore
 from .config import Config, ConfigError
+from .domainrename import rename_stores
 from .domains import discover
 from .artifact_import import ArtifactImporter
 from .events import EventRunner
@@ -200,6 +201,12 @@ class Service:
         loaded, failed = discover(cfg.domains_dir)
         domains = {d.key: d for d in loaded}
         load_errors = [(p.name, str(e)) for p, e in failed]
+        renamed = [(old, d.key) for d in loaded for old in d.instance.former_keys]
+        for old, new in renamed:
+            if domains.pop(old, None) is not None:
+                # 升级时旧文件没删：两个都装会让旧标识又长出一套绑定和点。
+                load_errors.append((old, f"模块 {old} 已改名为 {new}，旧模块文件还在，未装载，请删除它"))
+                logger.error("模块 %s 已改名为 %s，旧模块文件还在，未装载", old, new)
         if not domains:
             logger.warning("一个域都没装上（目录 %s）—— 服务照常起，但不会产出任何结论",
                            cfg.domains_dir)
@@ -210,6 +217,7 @@ class Service:
         bindings = BindingStore(cfg.data_dir / "bindings.db")
         # 工作台：标注/训练集/样本/工件/任务/片段。**平台级资产**，与点表同级同库规矩。
         workbench = Workbench(cfg.data_dir / "workbench.db")
+        rename_stores((points, bindings, workbench), renamed)
 
         # ④ hs 连接与调度
         can_write = cfg.can_write()

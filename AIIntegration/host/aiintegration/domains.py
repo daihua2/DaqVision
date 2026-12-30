@@ -18,6 +18,7 @@ import logging
 import re
 import sys
 from pathlib import Path
+from typing import Iterable
 
 from .types import Declaration
 
@@ -47,6 +48,8 @@ class Domain:
     """
 
     key: str = ""
+    #: 以前用过的标识。改 `key` 时把旧的写进来，服务启动时把存量数据就地改过来（`domainrename`）。
+    former_keys: tuple[str, ...] = ()
     display: str = ""
     version: str = "0.0.0"
 
@@ -97,10 +100,11 @@ class LoadedDomain:
     def key(self) -> str:
         return self.instance.key
 
-    def required_artifacts(self, params: dict[str, str]) -> tuple[str, ...]:
+    def required_artifacts(self, params: dict[str, str], roles: Iterable[str] = ()) -> tuple[str, ...]:
         """**这条绑定**要哪几类工件（契约 1.14 `Binding.requires_artifacts`）。
 
-        域可实现 `required_artifacts(params)` 按参数细分（如只启用经典算法的振动诊断不要基线）；
+        域可实现 `required_artifacts(params, roles)` 按参数与绑了哪几路细分（如只启用经典算法的振动诊断不要基线、
+        没绑齐高频模型那几路的伺服诊断不要模型）；
         不实现就是声明里的 `requires_artifacts`。★结果必须是声明的子集 —— 声明是「可能要」的全集，
         平台据它预备界面；按绑定多出一类等于声明漏报。越界或域自己抛错 ⇒ 记日志、退回声明（宁可多提示不可少）。
         """
@@ -109,7 +113,7 @@ class LoadedDomain:
         if fn is None:
             return declared
         try:
-            got = tuple(fn(dict(params)))
+            got = tuple(fn(dict(params), tuple(roles)))
         except Exception:  # noqa: BLE001 —— 域的错不许让列绑定失败
             logger.exception("域 %s 的 required_artifacts 抛错，按声明回", self.key)
             return declared

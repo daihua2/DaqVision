@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import dataorigin
+from .domainrename import rename_in
 from .types import MAX_STATE_BYTES
 
 logger = logging.getLogger(__name__)
@@ -194,6 +195,14 @@ CREATE TABLE IF NOT EXISTS reports (
     created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS ix_report_seg ON reports(segment_id);
+
+-- 每条绑定算到哪一拍（停机补算用，AICloud docs/91C §11）：服务重启后据它知道从哪儿起补。停用 / 删除时清掉。
+CREATE TABLE IF NOT EXISTS last_tick (
+    domain      TEXT    NOT NULL,
+    binding     TEXT    NOT NULL,
+    tick_us     INTEGER NOT NULL,
+    PRIMARY KEY (domain, binding)
+);
 
 CREATE TABLE IF NOT EXISTS domain_state (
     domain      TEXT    NOT NULL,
@@ -425,6 +434,11 @@ class Workbench:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def rename_domain(self, old: str, new: str) -> int:
+        """模块改了标识：本库存量改到新标识下（见 `domainrename`）。返回改了几行。"""
+        with self._lock, self._conn:
+            return rename_in(self._conn, old, new)
 
     # ── 标注 ──────────────────────────────────────────────────────────────
     def put_annotation(self, *, domain: str, binding: str, t_from: datetime,
@@ -1076,8 +1090,29 @@ class Workbench:
         with self._lock:
             cur = self._conn.execute(
                 "DELETE FROM domain_state WHERE domain=? AND binding=?", (domain, binding))
+            self._conn.execute("DELETE FROM last_tick WHERE domain=? AND binding=?", (domain, binding))
             self._conn.commit()
         return cur.rowcount > 0
+
+    # ── 算到哪一拍（停机补算）─────────────────────────────────────────────
+    def get_last_tick(self, domain: str, binding: str) -> "datetime | None":
+        with self._lock:
+            r = self._conn.execute("SELECT tick_us FROM last_tick WHERE domain=? AND binding=?",
+                                   (domain, binding)).fetchone()
+        return None if r is None else datetime.fromtimestamp(r["tick_us"] / 1e6, tz=timezone.utc)
+
+    def put_last_tick(self, domain: str, binding: str, tick: datetime) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO last_tick(domain,binding,tick_us) VALUES(?,?,?)"
+                " ON CONFLICT(domain,binding) DO UPDATE SET tick_us=excluded.tick_us",
+                (domain, binding, round(tick.timestamp() * 1e6)))
+            self._conn.commit()
+
+    def clear_last_tick(self, domain: str, binding: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM last_tick WHERE domain=? AND binding=?", (domain, binding))
+            self._conn.commit()
 
     # ── 自检用 ────────────────────────────────────────────────────────────
     def stats(self, domain: str = "") -> dict[str, int]:

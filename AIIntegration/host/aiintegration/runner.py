@@ -138,7 +138,7 @@ def run_domain(loaded: LoadedDomain, frame: Frame, states=None) -> RunResult:
     if not _has_trusted_input(frame):
         offending = [f.key for f in kept if f.quality.is_good()]
         if offending:
-            bad_q = Quality.INPUT_BAD if _has_any_sample(frame) else Quality.NO_INPUT
+            bad_q = Quality.INPUT_BAD if has_any_sample(frame) else Quality.NO_INPUT
             violation = (f"域 {loaded.key} 在没有任何可信输入时给出了质量 OK 的结论 {offending}，"
                          f"已改落 {bad_q.value} —— 这是域的缺陷（从没有数据里给出了结论）")
             logger.error("%s（绑定 %s，帧 [%s, %s]）", violation, frame.binding,
@@ -173,6 +173,6 @@ def _has_trusted_input(frame: Frame) -> bool:
     return any(s.quality.is_good() for samples in frame.channels.values() for s in samples)
 
 
-def _has_any_sample(frame: Frame) -> bool:
+def has_any_sample(frame: Frame) -> bool:
     """有样本但全不可信（INPUT_BAD）与根本没样本（NO_INPUT）要分开 —— 处置方向不同。"""
     return any(len(samples) for samples in frame.channels.values())

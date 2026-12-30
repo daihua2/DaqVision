@@ -49,6 +49,7 @@ import json
 import logging
 import threading
 import time
+from bisect import bisect_right
 from datetime import timedelta
 from pathlib import Path
 
@@ -264,6 +265,9 @@ class Trainer:
                     f"域 {job.domain} 的 train() 返回了 {type(artifact).__name__}，"
                     "应为 TrainedArtifact")
 
+            # 模块说的「学到了什么」原样给人看：启用前靠它判断选的时段对不对
+            if artifact.meta.get("summary"):
+                note += f"；{artifact.meta['summary']}"
             art_id = self._store(job, dataset, artifact, skipped, origins, n_used)
             secs = time.monotonic() - started
             self._wb.update_job(
@@ -458,20 +462,26 @@ def split_frame(whole: Frame, window_sec: float) -> list[Frame]:
     ★没数据的窗也照切出来（各路为空列表），由调用方决定丢不丢 —— 切分本身不判断。
     """
     n = frames_in(whole.t_end - whole.t_start, window_sec)
-    out: list[Frame] = []
-    for k in range(n):
-        a = whole.t_start + timedelta(seconds=k * window_sec)
-        b = a + timedelta(seconds=window_sec)
-        last = k == n - 1
+    if n == 0:
+        return []
+    width = timedelta(seconds=window_sec)
+    starts = [whole.t_start + timedelta(seconds=k * window_sec) for k in range(n)]
 
-        def inside(t, a=a, b=b, last=last) -> bool:
-            return a <= t < b or (last and t == b)
+    def cut(seq) -> list[list]:
+        """一路样本 → 每窗一份。★每个样本只定位一次：逐窗扫全部样本的话，3 天的基线（4320 窗 × 百万样本）要近 20 分钟，期间本服务应答很慢。"""
+        parts: list[list] = [[] for _ in range(n)]
+        for x in seq:
+            k = bisect_right(starts, x.t) - 1
+            if k >= 0 and (x.t < starts[k] + width or (k == n - 1 and x.t == starts[k] + width)):
+                parts[k].append(x)
+        return parts
 
-        out.append(dataclasses.replace(
-            whole, t_start=a, t_end=b,
-            channels={r: [x for x in seq if inside(x.t)] for r, seq in whole.channels.items()},
-            structs={r: [x for x in seq if inside(x.t)] for r, seq in whole.structs.items()}))
-    return out
+    channels = {r: cut(seq) for r, seq in whole.channels.items()}
+    structs = {r: cut(seq) for r, seq in whole.structs.items()}
+    return [dataclasses.replace(whole, t_start=a, t_end=a + width,
+                                channels={r: p[k] for r, p in channels.items()},
+                                structs={r: p[k] for r, p in structs.items()})
+            for k, a in enumerate(starts)]
 
 
 def _explain_skips(skipped: list[tuple[int, str]], *, total: int) -> str:

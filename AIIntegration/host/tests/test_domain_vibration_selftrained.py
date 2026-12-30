@@ -1,4 +1,4 @@
-"""低频采集AI振动诊断（`vibration`）AI 自训部分的回归（`algorithms=baseline`）。原 `vibration_baseline` 的用例，合并后照跑。
+"""振动故障预测模型（低频）（`vibration`）AI 自训部分的回归（`algorithms=baseline`）。原 `vibration_baseline` 的用例，合并后照跑。
 
 钉的东西按重要性排：
 1. **基线用中位数与四分位距**：少量离群值不能把尺度撑大；
@@ -30,11 +30,11 @@ CLASSIFY_KEYS = ("fault_class", "fault_vote")
 
 def _load():
     loaded, failed = discover(DOMAINS_DIR)
-    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration.py"]
+    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration_prediction.py"]
     assert not mine, f"AI 模型自训振动诊断装载失败：{mine}"
     by_key = {d.key: d for d in loaded}
-    assert "vibration" in by_key, f"没装上，只装到 {sorted(by_key)}"
-    return by_key["vibration"]
+    assert "vibration_prediction" in by_key, f"没装上，只装到 {sorted(by_key)}"
+    return by_key["vibration_prediction"]
 
 
 def _samples(*values):
@@ -49,7 +49,7 @@ def _samples(*values):
 
 
 def _frame(channels, params=None):
-    return Frame(domain="vibration", binding="dev1",
+    return Frame(domain="vibration_prediction", binding="dev1",
                  t_start=T0 - timedelta(seconds=1), t_end=T0 + timedelta(seconds=60),
                  channels=channels, params=dict(PARAMS if params is None else params))
 
@@ -65,7 +65,7 @@ def _by_key(findings):
 def _dataset(rows, label="正常", params=None):
     items = tuple(LabeledFrame(frame=_frame(_ch(**r), params), label=label, sample_id=i + 1)
                   for i, r in enumerate(rows))
-    return Dataset(domain="vibration", binding="dev1", name="基线集", items=items)
+    return Dataset(domain="vibration_prediction", binding="dev1", name="基线集", items=items)
 
 
 def _artifact(trained):
@@ -168,7 +168,7 @@ class TestDeviation(unittest.TestCase):
         #   （原先写的是截掉时区的 UTC「2026-09-17T08:00」，人会读错 8 小时）。
         later = T0 + timedelta(hours=3)
         ok = lambda v: [Sample(t=later, value=v, quality=Quality.OK, status_code=1)]
-        f = Frame(domain="vibration", binding="dev1", t_start=later - timedelta(seconds=60), t_end=later,
+        f = Frame(domain="vibration_prediction", binding="dev1", t_start=later - timedelta(seconds=60), t_end=later,
                   channels={"x_vel": ok(1.0), "z_vel": ok(0.5)}, params=dict(PARAMS),
                   artifacts={"baseline": self.art})
         ev = _by_key(self.d.infer(f))["evidence"].value

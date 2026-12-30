@@ -376,15 +376,15 @@ class TestStatusAlarm(unittest.TestCase):
 
 
 class TestSnapshotExtras(unittest.TestCase):
-    ROWS = [PointRow("vibration", "s1", "status", 1000, "AI.vibration.s1.status", "", "string", 2002, 2001),
-            PointRow("vibration", "s1", "vel_max", 1001, "AI.vibration.s1.vel_max", "mm/s", "float", 2002, 2001)]
+    ROWS = [PointRow("vibration_prediction", "s1", "status", 1000, "AI.vibration_prediction.s1.status", "", "string", 2002, 2001),
+            PointRow("vibration_prediction", "s1", "vel_max", 1001, "AI.vibration_prediction.s1.vel_max", "mm/s", "float", 2002, 2001)]
 
     def puts(self, extras=None):
         return {x.id: x.entity for x in build_snapshot_frames(self.ROWS, extras=extras)
                 if x.op == hs.EntityConfigPush.PUT}
 
     def extras(self):
-        return SnapshotExtras(binding_des={("vibration", "s1"): "1#泵 驱动端"},
+        return SnapshotExtras(binding_des={("vibration_prediction", "s1"): "1#泵 驱动端"},
                               point_des={1000: "1#泵 驱动端·检测状态"},
                               alarms={1000: build_status_alarm(TestStatusAlarm.VIB, 30)})
 
@@ -400,7 +400,7 @@ class TestSnapshotExtras(unittest.TestCase):
         self.assertEqual(json.loads(p[2002].Paras), {"Des": "1#泵 驱动端"})
         self.assertEqual(json.loads(p[1000].Paras)["Des"], "1#泵 驱动端·检测状态")
         self.assertNotIn("Des", json.loads(p[1001].Paras))
-        self.assertEqual((p[2002].Name, p[1000].Name), ("AI.vibration.s1", "AI.vibration.s1.status"),
+        self.assertEqual((p[2002].Name, p[1000].Name), ("AI.vibration_prediction.s1", "AI.vibration_prediction.s1.status"),
                          "实时库 8086 按点名精确查点，名字随显示名变查询方就断（H-282 §5）")
         self.assertEqual(p[2001].Paras, "", "域实体不带说明")
 

@@ -1,4 +1,4 @@
-"""低频振动 · 故障分类（13 标量随机森林，`domains/vibration.py` §0.7）。
+"""低频振动 · 故障分类（13 标量随机森林，`domains/vibration_prediction.py` §0.7）。
 
 2026-10-08 用户定：恢复原 v5 的 13 标量分类、手写零依赖；结果只报、不推检测状态。
 ★这里最要紧的几条是 v5 当年缺的：按样本留出验证（不按帧）、每类最小样本量、accuracy 不是训练集自测。
@@ -33,9 +33,9 @@ CENTERS = {
 
 def _load():
     loaded, failed = discover(DOMAINS_DIR)
-    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration.py"]
+    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration_prediction.py"]
     assert not mine, f"振动域装载失败：{mine}"
-    return {d.key: d for d in loaded}["vibration"]
+    return {d.key: d for d in loaded}["vibration_prediction"]
 
 
 def _samples(*values):
@@ -50,7 +50,7 @@ def _samples(*values):
 
 
 def _frame(values, params=None, artifacts=None):
-    return Frame(domain="vibration", binding="dev1",
+    return Frame(domain="vibration_prediction", binding="dev1",
                  t_start=T0 - timedelta(seconds=1), t_end=T0 + timedelta(seconds=60),
                  channels={k: _samples(v) for k, v in values.items()},
                  params=dict(PARAMS if params is None else params), artifacts=dict(artifacts or {}))
@@ -69,7 +69,7 @@ def _dataset(per_class=(4, 5), centers=CENTERS, algo="classifier", params=None, 
             sid += 1
             items += [LabeledFrame(frame=_frame(_noisy(center, rng), params), label=label, sample_id=sid)
                       for _ in range(per_class[1])]
-    return Dataset(domain="vibration", binding="dev1", name="分类集", items=tuple(items), algo=algo)
+    return Dataset(domain="vibration_prediction", binding="dev1", name="分类集", items=tuple(items), algo=algo)
 
 
 def _artifact(trained):
@@ -118,7 +118,7 @@ class TestTraining(unittest.TestCase):
 
     def test_零第三方依赖(self):
         # 与安装脚本同一把尺子：声明了第三方依赖，现场缺包时整个振动域都不铺（定案 2.4）
-        self.assertEqual(parse_requires(DOMAINS_DIR / "vibration.py"), ())
+        self.assertEqual(parse_requires(DOMAINS_DIR / "vibration_prediction.py"), ())
 
     def test_客户看得到的地方不写算法名(self):
         # C-166：AICloud 用户的规矩，算法名属商业机密。声明里的显示名 / 说明 / 选项，与模型的算法名、
@@ -187,7 +187,7 @@ class TestNoLeakage(unittest.TestCase):
             label = "甲" if v % 2 else "乙"
             items += [LabeledFrame(frame=_frame({"x_vel": float(v)}), label=label, sample_id=v)
                       for _ in range(10)]
-        ds = Dataset(domain="vibration", binding="dev1", name="泄漏", items=tuple(items), algo="classifier")
+        ds = Dataset(domain="vibration_prediction", binding="dev1", name="泄漏", items=tuple(items), algo="classifier")
         trained = _load().instance.train(ds, ProgressSink())
         self.assertLess(trained.accuracy, 0.5, json.loads(trained.blob)["holdout"])
 

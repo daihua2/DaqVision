@@ -1,4 +1,4 @@
-"""低频采集AI振动诊断（`vibration`）经典算法部分的回归（`algorithms=classic`）。原 `vibration_iso` 的用例，合并后照跑。
+"""振动故障预测模型（低频）（`vibration`）经典算法部分的回归（`algorithms=classic`）。原 `vibration_iso` 的用例，合并后照跑。
 
 ★用**真的装载器**（`discover`）从真的 `domains/` 目录装，不在用例里手搓一个类。
 
@@ -42,11 +42,11 @@ JUDGMENT_PARAMS = {"ratedPowerKw", "supportClass", "vel_is_rms", "axialAxis"}
 
 def _load():
     loaded, failed = discover(DOMAINS_DIR)
-    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration.py"]
+    mine = [(str(p), repr(e)) for p, e in failed if p.name == "vibration_prediction.py"]
     assert not mine, f"经典算法振动诊断装载失败：{mine}"
     by_key = {d.key: d for d in loaded}
-    assert "vibration" in by_key, f"没装上，只装到 {sorted(by_key)}"
-    return by_key["vibration"]
+    assert "vibration_prediction" in by_key, f"没装上，只装到 {sorted(by_key)}"
+    return by_key["vibration_prediction"]
 
 
 def _samples(*values, start=T0):
@@ -61,7 +61,7 @@ def _samples(*values, start=T0):
 
 
 def _frame(channels, params=None):
-    return Frame(domain="vibration", binding="dev1",
+    return Frame(domain="vibration_prediction", binding="dev1",
                  t_start=T0 - timedelta(seconds=1), t_end=T0 + timedelta(seconds=60),
                  channels=channels, params=dict(FULL_PARAMS if params is None else params))
 

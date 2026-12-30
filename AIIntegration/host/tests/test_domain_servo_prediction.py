@@ -1,4 +1,4 @@
-"""模块 4「AI 伺服/机械臂运行监测」的回归（需要 numpy / onnxruntime / onnx —— 视觉环境里跑）。
+"""模块 4「伺服故障预测模型」的回归（需要 numpy / onnxruntime / onnx —— 视觉环境里跑）。
 
 ★不用真模型：原项目 v4 的伺服模型**训练代码与数据都没找到**，我方手上没有权重。
   这里**在测试里现造 ONNX**：输出 = 前两路通道在窗口上的均值 —— 于是"哪一路被喂到了
@@ -34,7 +34,7 @@ RATE = 10.0
 
 def build_model(*, channels=ROLES, classes=("正常", "轴承退化"), rate_hz=RATE,
                 window_len=WIN, channels_first=False, omit=(), algo="cnn_lstm",
-                out_len=None, time_dynamic=False):
+                out_len=None, time_dynamic=False, normalization="builtin", scaler=None):
     """造一个伺服形 ONNX：输出 = channels 里**前两路**在时间轴上的均值。
 
     于是「第 0 类的分」= channels[0] 那一路的均值，「第 1 类的分」= channels[1] 那一路的均值
@@ -63,10 +63,11 @@ def build_model(*, channels=ROLES, classes=("正常", "轴承退化"), rate_hz=R
         outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, k])])
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 12)])
     model.ir_version = 7
-    for key, val in (("channels", ",".join(channels)),
-                     ("classes", ",".join(classes)),
-                     ("rate_hz", str(rate_hz)),
-                     ("algo", algo)):
+    meta = [("channels", ",".join(channels)), ("classes", ",".join(classes)),
+            ("rate_hz", str(rate_hz)), ("algo", algo), ("normalization", normalization)]
+    if scaler:  # (mean, std) 两组各 len(channels) 个数
+        meta += [("scaler_mean", ",".join(map(str, scaler[0]))), ("scaler_std", ",".join(map(str, scaler[1])))]
+    for key, val in meta:
         if key in omit:
             continue
         m = model.metadata_props.add()
@@ -80,9 +81,9 @@ class ServoBase(unittest.TestCase):
     def setUpClass(cls):
         from aiintegration.domains import discover
         loaded, failed = discover(DOMAINS_DIR)
-        bad = [(p, e) for p, e in failed if p.name == "servo_health.py"]
+        bad = [(p, e) for p, e in failed if p.name == "servo_prediction.py"]
         assert not bad, f"伺服域装载失败：{bad}"
-        cls.loaded = {d.key: d for d in loaded}["servo_health"]
+        cls.loaded = {d.key: d for d in loaded}["servo_prediction"]
 
     def setUp(self):
         self.dom = type(self.loaded.instance)()      # 每个用例新实例，免得模型缓存串味
@@ -115,20 +116,20 @@ class ServoBase(unittest.TestCase):
             arts["model"] = self.art()
         elif isinstance(artifact, ArtifactBlob):
             arts["model"] = artifact
-        return Frame(domain="servo_health", binding="joint1",
+        return Frame(domain="servo_prediction", binding="joint1",
                      t_start=T_END - timedelta(seconds=60), t_end=T_END,
-                     channels=channels, params=dict(params or {}), artifacts=arts)
+                     channels=channels, params={"sampling_mode": "high", **(params or {})}, artifacts=arts)
 
     def out(self, frame):
-        return {f.key: f for f in self.dom.infer(frame)}
+        return {f.key: f for f in self.dom.infer(frame).findings}
 
 
 class TestDeclare(ServoBase):
-    def test_九路全必填(self):
+    def test_九路加两路对照_只有转矩必填(self):
         d = self.dom.declare()
-        self.assertEqual(tuple(i.role for i in d.inputs), ROLES)
-        self.assertTrue(all(i.required for i in d.inputs),
-                        "9 路是一个整体，缺一路结论就不成立 —— 不该有选填的")
+        self.assertEqual(tuple(i.role for i in d.inputs), ROLES + ("peer_torque", "peer_motor_temp"))
+        self.assertEqual([i.role for i in d.inputs if i.required], ["torque"],
+                         "现场每台只有扭矩、温度（docs/31A §6）；高频模型的 9 路齐不齐由选算法时核")
         self.assertTrue(all(i.kind == "point" for i in d.inputs))
 
     def test_模型参数缺省是CNN_LSTM(self):
@@ -136,15 +137,13 @@ class TestDeclare(ServoBase):
         self.assertEqual(p.default, "cnn_lstm")
         self.assertEqual(p.choices, ("cnn_lstm", "decision_tree", "svm"))
 
-    def test_能力位有artifact没有train(self):
-        caps = self.dom.capabilities()
-        self.assertIn("artifact", caps)
-        self.assertNotIn("train", caps, "本域不训练 —— 原项目的训练代码与数据都没找到")
+    def test_能力位有artifact与train_训练只采低频基线(self):
+        self.assertEqual(self.dom.capabilities(), {"infer", "artifact", "train"})
 
     def test_自述第三方依赖(self):
         """没有这一行，发布件会把本域铺到没有 onnxruntime 的现场，常驻一条装载错误。"""
         from aiintegration.domaindeps import parse_requires
-        self.assertEqual(set(parse_requires(DOMAINS_DIR / "servo_health.py")),
+        self.assertEqual(set(parse_requires(DOMAINS_DIR / "servo_prediction.py")),
                          {"numpy", "onnxruntime"})
 
 
@@ -215,7 +214,63 @@ class TestValidateArtifact(ServoBase):
         self.rejected(b"\x00\x01 not an onnx model", contains="不是可用的伺服 ONNX 模型")
 
 
+class TestNormalizationAndStatus(ServoBase):
+    """2026-12-23（AICloud docs/31A §4.4.2）：导入时必须声明归一化；出「检测状态」；结论与概率标主要结论。"""
+
+    def test_缺normalization就拒(self):
+        err, _ = self.dom.validate_artifact("model", build_model(omit=("normalization",)))
+        self.assertIn("normalization", err)
+        self.assertIn("z-score", err)
+
+    def test_zscore缺scaler就拒(self):
+        err, _ = self.dom.validate_artifact("model", build_model(normalization="zscore"))
+        self.assertIn("scaler_mean", err)
+
+    def test_zscore的std有零就拒(self):
+        n = len(ROLES)
+        err, _ = self.dom.validate_artifact("model", build_model(normalization="zscore", scaler=([0] * n, [1] * (n - 1) + [0])))
+        self.assertIn("非正数", err)
+
+    def test_zscore推理前先归一化(self):
+        # 原始量 pos_cmd=5 > pos_act=1 本该判「正常」；scaler 把 pos_cmd 减掉 10 ⇒ 归一化后 pos_act 更大 ⇒ 「轴承退化」
+        n = len(ROLES)
+        mean = [10.0] + [0.0] * (n - 1)
+        blob = build_model(normalization="zscore", scaler=(mean, [1.0] * n))
+        got = self.out(self.frame(values={"pos_cmd": 5.0, "pos_act": 1.0}, artifact=self.art(blob, aid=7)))
+        self.assertEqual(got["verdict"].value, "轴承退化")
+        self.assertEqual(json.loads(got["evidence"].value)["归一化"], "zscore")
+
+    def test_检测状态照结论对应(self):
+        from aiintegration.types import STATUS_NORMAL, STATUS_WARNING
+        ok = self.out(self.frame(values={"pos_cmd": 5.0, "pos_act": 1.0}))
+        self.assertEqual(ok["status"].value, STATUS_NORMAL)
+        bad = self.out(self.frame(values={"pos_cmd": 1.0, "pos_act": 5.0}))
+        self.assertEqual(bad["status"].value, STATUS_WARNING)
+
+    def test_给不出结论时检测状态同落坏码不报正常(self):
+        from aiintegration.quality import Quality
+        got = self.out(self.frame(artifact=None))
+        self.assertIs(got["status"].quality, Quality.MODEL_NOT_LOADED)
+        self.assertIsNone(got["status"].value)
+
+    def test_声明里有检测状态且结论与概率是主要结论(self):
+        from aiintegration.types import ROLE_STATUS
+        outs = {o.key: o for o in self.dom.declare().outputs}
+        self.assertEqual(outs["status"].role, ROLE_STATUS)
+        self.assertTrue(outs["verdict"].headline)
+        self.assertTrue(outs["probability"].headline)
+        self.assertFalse(outs["evidence"].headline)
+
+
 class TestInfer(ServoBase):
+    def test_自动_九路十赫兹走高频模型_缺一路走低频(self):
+        got = self.out(self.frame(values={"pos_cmd": 5.0}, params={"sampling_mode": "auto"}))
+        self.assertEqual((got["mode"].value, got["verdict"].value), ("high", "正常"))
+        self.assertIn("probability", got)
+        self.assertNotIn("score", got)
+        got = self.out(self.frame(values={"pos_cmd": 5.0}, params={"sampling_mode": "auto"}, drop=("iq",)))
+        self.assertEqual(got["mode"].value, "low")
+
     def test_正常出结论且T是帧右端(self):
         from aiintegration.quality import Quality
         # channels[0]=pos_cmd → 第 0 类「正常」；让它更大
@@ -259,8 +314,8 @@ class TestInfer(ServoBase):
         got = self.out(self.frame(artifact=None))
         self.assertIs(got["verdict"].quality, Quality.MODEL_NOT_LOADED)
         self.assertIsNone(got["verdict"].value)
-        self.assertIs(got["evidence"].quality, Quality.OK,
-                      "判据摘要本身没算错，它说的就是为什么没给")
+        self.assertIs(got["evidence"].quality, Quality.MODEL_NOT_LOADED,
+                      "判据摘要跟其它结论同一个码（骨架不许没数时出 OK），原因照样带着")
         self.assertIn("不拿默认模型顶", got["evidence"].value)
 
     def test_工件用不了也落MODEL_NOT_LOADED(self):
@@ -287,6 +342,7 @@ class TestInfer(ServoBase):
         got = self.out(self.frame(drop=ROLES))
         self.assertIs(got["verdict"].quality, Quality.NO_INPUT)
         self.assertIn("驱动器通讯口", got["evidence"].value)
+        self.assertIs(got["evidence"].quality, Quality.NO_INPUT, "没数时判据摘要也不许是 OK（骨架硬规则）")
 
     def test_缺一路也不算(self):
         from aiintegration.quality import Quality
