@@ -1,6 +1,6 @@
 """服务入口 —— 把骨架八件装配起来跑。
 
-    身份 → 日志 → 装载域 → 点表/绑定 → 连 hs → 建点推快照 → 调度 → 对外口
+    占控制面口 → 身份 → 日志 → 装载域 → 点表/绑定 → 连 hs → 建点推快照 → 调度 → 对外口
 
 ★**只有本进程持有身份并对外通信**（对 hs 的 gRPC、对 AICloud 的两个口都在这里）。
   域跑在各自的 worker 里、只吃数据出结论 —— 理由见 `hsclient` 模块头（多进程共用一份身份
@@ -132,6 +132,23 @@ def _setup_logging(store: LogStore) -> None:
     root.addHandler(LogStoreHandler(store))
 
 
+def bind_api(addr: str) -> grpc.Server | None:
+    """占住控制面 gRPC 口，**先占后用**：处理器随后再挂、`start()` 之前不应答。绑不上回 None。
+
+    ★必须关 `SO_REUSEPORT`：grpcio 缺省开着，两个实例能同时绑上同一个口、谁都不报错，
+      请求时而到这个、时而到那个（2027-01-01 按 hs 提醒实测复现）。
+    ★绑不上时新版 grpcio **抛 `RuntimeError`**，老版回 0，两种都接。
+    """
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8),
+                         options=(("grpc.so_reuseport", 0),))
+    try:
+        if server.add_insecure_port(addr) != 0:
+            return server
+    except RuntimeError:
+        pass
+    return None
+
+
 def rediagnose_segment(seg, *, domains, bindings, fetcher, artifacts):
     """对一个归档片段再判别一次（`C-11 §3.4`）。返回 `([(Finding, 显示名)], 备注)`。
 
@@ -192,6 +209,15 @@ class Service:
         except ConfigError as e:
             logger.error("监听地址不合规：%s —— 服务不启动（改对再起）", e)
             return 2
+
+        # ⓪' 先占住控制面的口（★同样在生成身份、建库、连 hs **之前**）。
+        #   误起第二个实例时必须在这里就退：两份进程共用同一个 guid，等推完点表、起了调度才发现口被占，
+        #   已经往实时库写过一遍了。口在这里占住、⑤ 才 start，其间连进来的请求等着，不会被拒。
+        server = bind_api(cfg.api_listen)
+        if server is None:
+            logger.error("gRPC 口绑不上 %s —— 端口被占（多半已有一个 AI 服务在跑）。服务不启动，没有动实时库",
+                         cfg.api_listen)
+            return 1
 
         # ① 身份：读得到就用，两处都没有才生成；生成后立刻两处都写、永不重生成。
         guid = SystemGuid(cfg.guid_paths).load_or_create()
@@ -279,11 +305,7 @@ class Service:
                              workbench=workbench, rediagnose=rediagnose,
                              trainer=trainer, points=points,
                              hs_client=client, structs=structs, registration=registration)
-        server = grpc.server(futures.ThreadPoolExecutor(max_workers=8),
-                             handlers=(api.build_handler(svc),))
-        if server.add_insecure_port(cfg.api_listen) == 0:
-            logger.error("gRPC 口绑不上 %s —— 端口被占？服务退出", cfg.api_listen)
-            return 1
+        server.add_generic_rpc_handlers((api.build_handler(svc),))     # 口在 ⓪' 已占住
         server.start()
         logger.warning("控制面 gRPC 监听 %s（只面向 AICloud 后端，浏览器不直连）", cfg.api_listen)
 

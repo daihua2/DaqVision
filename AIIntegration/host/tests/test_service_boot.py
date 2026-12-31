@@ -12,6 +12,7 @@
 import tempfile
 import threading
 import unittest
+from concurrent import futures
 from pathlib import Path
 
 import grpc
@@ -19,7 +20,7 @@ import grpc
 from aiintegration.api import SERVICE
 from aiintegration.apiproto import aiintegration_pb2 as pb
 from aiintegration.config import Config
-from aiintegration.service import Service
+from aiintegration.service import Service, bind_api
 
 DOM = '''
 from aiintegration.domains import Domain
@@ -138,6 +139,51 @@ class TestServiceBoot(unittest.TestCase):
         self.assertGreater(res.TotalCount, 0)
         text = "\n".join(r.Message for r in res.Logs)
         self.assertIn("写路径未就绪", text, "降级要可见：静默降级 = 现场以为在跑其实没结果")
+
+
+class TestPortTaken(unittest.TestCase):
+    """误起第二个实例：必须当场退出，而且什么都还没动过。"""
+
+    def test_口已被另一个实例占着时直接退出且没动身份和库(self):
+        # ★占口的一方用 grpcio **缺省**选项（= 开着端口复用），这是最容易放行的情形：
+        #   我方不关复用的话，下面这个 Service 会照常起来，两边抢请求。
+        holder = grpc.server(futures.ThreadPoolExecutor(1))
+        port = holder.add_insecure_port("127.0.0.1:0")
+        holder.start()
+        self.addCleanup(lambda: holder.stop(0).wait())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "domains").mkdir()
+            svc = Service(Config(
+                root=root, domains_dir=root / "domains", data_dir=root / "data", cert_dir=root / "cert",
+                guid_paths=[root / "system.guid", root / "system.guid.bak"],
+                hs_read_addr="127.0.0.1:1", hs_write_addr="",
+                api_listen=f"127.0.0.1:{port}", http_listen="127.0.0.1:50933", log_capacity=100))
+            rc = []
+            t = threading.Thread(target=lambda: rc.append(svc.run()), daemon=True)
+            t.start()
+            t.join(timeout=10)
+            alive = t.is_alive()
+            svc.stop()                       # 真起来了也要停掉，别拖累后面的用例
+            t.join(timeout=15)
+            self.assertFalse(alive, "口被占着却照样起来了")
+            self.assertEqual(rc, [1])
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["domains"],
+                             "退出前已经生成了身份或建了库 —— 绑口排晚了")
+
+    def test_停掉后同一个口立刻能再绑上(self):
+        """关了端口复用不能妨碍重启：有客户端连过、刚停，新进程马上要能绑回来。"""
+        first = bind_api("127.0.0.1:50934")
+        self.assertIsNotNone(first)
+        first.start()
+        ch = grpc.insecure_channel("127.0.0.1:50934", options=[("grpc.enable_http_proxy", 0)])
+        self.addCleanup(ch.close)
+        grpc.channel_ready_future(ch).result(timeout=10)
+        self.assertIsNone(bind_api("127.0.0.1:50934"), "前一个还在，第二个不该绑上")
+        first.stop(0).wait()
+        again = bind_api("127.0.0.1:50934")
+        self.assertIsNotNone(again, "刚停就绑不回来，重启会起不来")
+        again.stop(0).wait()
 
 
 def _with_ports(cfg: Config, api_listen: str, http_listen: str) -> Config:
