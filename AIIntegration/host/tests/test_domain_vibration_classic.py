@@ -7,7 +7,7 @@
 2. **机组类别只有第 1、2 组**，「不适用」不出分级；参数键与取值逐字照平台台账（`C-64 §2.3`）；
 3. **ISO 边界判在正确的一侧**；
 4. **坏值不当成 0**；
-5. **T 取样本自己的时刻**；
+5. **T 取窗口末尾**，窗长改大也不倒回；峰值在窗内的位置写进判据摘要；
 6. **检测状态**：A/B 正常、C 警告、D 危险、停机；分级给不出时同落坏码（`C-65 §2`）；
 7. 低速设备（工业机器与泵）照常按速度出分级，但警示标准要求另看位移、可能判轻；方向性只作提示；一条绑定只管一个传感器的三轴（`C-64 §2.1`）。
 """
@@ -679,10 +679,41 @@ class TestBadInput(unittest.TestCase):
         out = _by_key(self.d.instance.infer(_frame({"x_vel": []})))
         self.assertEqual(set(out), declared)
 
-    def test_T取那笔样本自己的时刻(self):
-        f = _frame({"x_vel": _samples(1.0, 1.5, 3.9, 1.2)})
-        out = _by_key(self.d.instance.infer(f))
-        self.assertEqual(out["vel_max"].t, T0 + timedelta(seconds=2))
+    def test_每条结论的T都取窗口末尾(self):
+        chans = {"x_vel": _samples(1.0, 1.5, 3.9, 1.2), "z_vel": _samples(0.2, 0.3, 0.4, 0.3)}
+        for algos in ("classic", "baseline", "both"):
+            for stop in ("", "10"):          # 10 ⇒ 判停机，走另一条出口
+                with self.subTest(algos=algos, stop=stop):
+                    f = _frame(chans, dict(FULL_PARAMS, algorithms=algos, stop_threshold=stop))
+                    out = self.d.instance.infer(f)
+                    self.assertEqual({x.t for x in out}, {f.t_end})
+
+    def test_峰值位置写进判据摘要且只说相对时长(self):
+        for stop in ("", "10"):
+            with self.subTest(stop=stop):
+                f = _frame({"x_vel": _samples(1.0, 1.5, 3.9, 1.2)}, dict(FULL_PARAMS, stop_threshold=stop))
+                text = _by_key(self.d.instance.infer(f))["evidence"].value
+                self.assertIn("窗口结束前 58 秒", text)
+                self.assertNotIn(str(T0.year), text, "夹了绝对时刻，前端换不了时区")
+
+    def test_窗长改大或前一拍是坏值时结论时刻都不倒回(self):
+        """12-31 现场两例：gid 3066 窗长改大后包进更早的高值；gid 3110 前一拍无样本、落坏值在窗口末尾。"""
+        early, late = T0, T0 + timedelta(seconds=150)
+        src = [Sample(t=early, value=3.9, quality=Quality.OK, status_code=1),
+               Sample(t=late, value=1.0, quality=Quality.OK, status_code=1)]
+
+        def at(end, window):
+            start = end - timedelta(seconds=window)
+            f = Frame(domain="vibration_prediction", binding="dev1", t_start=start, t_end=end,
+                      channels={"x_vel": [s for s in src if start <= s.t <= end]}, params=dict(FULL_PARAMS))
+            return _by_key(self.d.instance.infer(f))["status"]
+
+        good = at(T0 + timedelta(seconds=180), 60)
+        bad = at(T0 + timedelta(seconds=240), 60)
+        wide = at(T0 + timedelta(seconds=300), 300)
+        self.assertEqual([x.quality for x in (good, bad, wide)], [Quality.OK, Quality.NO_INPUT, Quality.OK])
+        self.assertLess(good.t, bad.t)
+        self.assertLess(bad.t, wide.t)
 
     def test_走骨架校验路径结论齐全(self):
         f = _frame({"x_vel": _samples(1.0, 3.9), "z_vel": _samples(0.2, 0.3)})

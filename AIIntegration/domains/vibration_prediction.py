@@ -77,6 +77,14 @@
   每类精确率/召回率与混淆矩阵、每类最小样本量门槛 —— 不够就训练失败并说清，不训一个「永远答多数类」的模型。
   `accuracy` 是**留出集**上的，不是训练集自测（v5 那 71 个 1.0 就是这么来的）。
 - 结论「故障类别」「票数占比」**只报，不推检测状态**；票数占比是各树叶子分布的平均，★不是概率。
+
+## 0.8 结论时刻：窗口末尾
+
+> 2026-12-31 用户定。原先取窗内最大值那笔样本的时刻（`AI-77 §2`），平台把窗长改大后窗口重新包进更早的高值，
+> 结论时刻就倒回；坏值结论本就取窗口末尾，其后的正常结论也会退到它之前（hs 12-31 统计：一天 67 条、最多早 578 秒）。
+
+好坏结论一律取 `frame.t_end`：节拍只往前走，每个点的时刻也就只往前走。
+峰值落在哪由判据摘要写明「窗口结束前 N 秒」。
 """
 
 from __future__ import annotations
@@ -328,7 +336,7 @@ class Vibration(Domain):
     key = "vibration_prediction"
     former_keys = ("vibration",)  # 2026-12-26 改名；存量数据由服务启动时就地改过来（domainrename）
     display = "振动故障预测模型（低频）"
-    version = "1.4.2"   # 1.4.2（2026-12-10）：客户看得到的两处不写算法名 —— 「启用故障分类」说明与分类器的算法名改为「AI 故障分类」（C-166）；已存模型的算法名不随之变。1.4.1（2026-10-15）：删去已作废参数 machineGroup 的声明 —— 平台全环境已不再下发（C-108），再带即按未声明拒存。1.4.0（2026-10-14）：分组改由本模块推出 —— 新增参数 shaftHeightMm，电机按轴中心高分组、缺则按功率并警示；machineGroup 作废不采用；新增结论「机器分组」「分组依据」（C-103、C-104）。1.3.1（2026-10-14）：扩展型式 rotaryPD，回转容积式压缩机 / 风机判无适用标准（AI-109）。1.3.0（2026-10-12）：按标准判级 —— 只取径向判区、不在国标范围不出烈度区并警示、低速警示可能判轻（定案 §1.5.2）；适用与否与分组由本模块按设备类别 / 功率 / 转速判（§1.5.3）；无标准时可用自定门槛（§1.5.4）；自定门槛不填时 ≤15 kW 且无专门标准的按 GB/T 41850.1 附录 C 下端判（§1.5.4，10-13）；设备类型改为 ISO 14224 类别 + 型式，接机组推出的联接设备与泵安装环境（§1.5.5，C-94，10-13）；扩展类 servoMotor 判级同电动机并警示变工况（C-98，10-13）；10-13 已部署
+    version = "1.5.0"   # 1.5.0（2026-12-31）：结论时刻改取窗口末尾，原取峰值样本时刻、窗长改大时会倒回；峰值在窗口结束前多少秒写进判据摘要（§0.8）。1.4.2（2026-12-10）：客户看得到的两处不写算法名 —— 「启用故障分类」说明与分类器的算法名改为「AI 故障分类」（C-166）；已存模型的算法名不随之变。1.4.1（2026-10-15）：删去已作废参数 machineGroup 的声明 —— 平台全环境已不再下发（C-108），再带即按未声明拒存。1.4.0（2026-10-14）：分组改由本模块推出 —— 新增参数 shaftHeightMm，电机按轴中心高分组、缺则按功率并警示；machineGroup 作废不采用；新增结论「机器分组」「分组依据」（C-103、C-104）。1.3.1（2026-10-14）：扩展型式 rotaryPD，回转容积式压缩机 / 风机判无适用标准（AI-109）。1.3.0（2026-10-12）：按标准判级 —— 只取径向判区、不在国标范围不出烈度区并警示、低速警示可能判轻（定案 §1.5.2）；适用与否与分组由本模块按设备类别 / 功率 / 转速判（§1.5.3）；无标准时可用自定门槛（§1.5.4）；自定门槛不填时 ≤15 kW 且无专门标准的按 GB/T 41850.1 附录 C 下端判（§1.5.4，10-13）；设备类型改为 ISO 14224 类别 + 型式，接机组推出的联接设备与泵安装环境（§1.5.5，C-94，10-13）；扩展类 servoMotor 判级同电动机并警示变工况（C-98，10-13）；10-13 已部署
 
     # ── 声明 ──────────────────────────────────────────────────────────────
     def declare(self) -> Declaration:
@@ -719,7 +727,8 @@ class Vibration(Domain):
 
         dominant = max(peaks, key=lambda k: peaks[k])
         vel_max = peaks[dominant]
-        t = times[dominant]                    # ★T 取那笔样本自己的时刻
+        t = frame.t_end                        # ★T 取窗口末尾，不取峰值样本的时刻（§0.8）
+        when = _before_end(frame, times[dominant])
 
         out: list[Finding] = []
         if classic:
@@ -735,12 +744,12 @@ class Vibration(Domain):
                 out += [Finding(key="iso_zone", value=STOPPED, quality=Quality.OK, t=t),
                         Finding(key="iso_zone_code", value=0, quality=Quality.OK, t=t),
                         Finding(key="direction_hint", value=STOPPED, quality=Quality.OK, t=t)]
-            out.append(Finding(key="evidence", value=f"{state_note}；不判烈度与方向、不比基线",
+            out.append(Finding(key="evidence", value=f"{state_note}（{when}）；不判烈度与方向、不比基线",
                                quality=Quality.OK, t=t))
             return out
 
         parts: list[str] = [f"取窗口内最大值：{'/'.join(f'{k}={peaks[k]:.3f}' for k in sorted(peaks))}"
-                            f"；最大在 {dominant} {vel_max:.3f} mm/s"]
+                            f"；最大在 {dominant} {vel_max:.3f} mm/s（{when}）"]
         c_level, c_bad = None, None          # 经典部分的档位 / 算不出的码
         b_level, b_bad = None, None          # 自训部分的档位 / 算不出的码
 
@@ -1892,6 +1901,11 @@ def _baseline_age(model: dict, t: datetime) -> str:
     if hours < 48:
         return f"采自约 {round(hours)} 小时前"
     return f"采自约 {round(hours / 24)} 天前"
+
+
+def _before_end(frame: Frame, t: datetime) -> str:
+    """峰值样本在窗口结束前多久 —— 说**相对时长**，不写绝对时刻（理由同 `_baseline_age`）。"""
+    return f"窗口结束前 {max(0, round((frame.t_end - t).total_seconds()))} 秒"
 
 
 def _where_in_segment(hot: LabeledFrame, frames) -> str:
