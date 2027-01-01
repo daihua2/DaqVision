@@ -45,7 +45,7 @@ wsl bash /mnt/d/Project/daqvision/AIIntegration/host/run-tests.sh py310    # 只
 
 ## 发布
 
-`PYV=3.10 bash AIIntegration/packaging/make-release.sh amd64-cpu`（AISERVER）。`PYV` **没有缺省**，必须按目标机 `python3 -V` 给。部署到 AISERVER 属于对外动作，**每次先经用户授权**。
+`PYV=3.10 bash AIIntegration/packaging/make-release.sh amd64-cpu`（AISERVER）。`PYV` **没有缺省**，必须按目标机 `python3 -V` 给。部署到 AISERVER 属于对外动作，**先经 hs 与 AICloud 两家同意**（见「往来函」一节）。
 
 ## 往来函（与 AICloud / historystore / daqgate）
 
@@ -54,7 +54,8 @@ wsl bash /mnt/d/Project/daqvision/AIIntegration/host/run-tests.sh py310    # 只
 - 编号前缀：我方 `AI-`，AICloud `C-`，historystore `H-`，daqgate `D-`；接龙不跳号。
 - **发文前先 `ls -lt` 该目录**，确认没漏看对方来函、编号没撞。回执一律新建文件不追加；发出不改，订正另发。
 - **发函可自行决定，不必等用户点头**（2026-10-07 用户授权）；发完在回复里报函号与投递时刻（UTC）。投前照旧 `ls -lt` 核来函与编号。
-- **部署、改现场**仍是对外动作，先经用户授权。
+- **部署我方 AI 服务**：MQTT 告知 hs 与 AICloud，**两家都明确同意即可，不必问用户**（2027-01-01 用户授权，原话「部署以后 hs,AICloud 同意即可，不用问我」）；没回不算同意，做完报用户。
+- **其余改现场**（系统设置、别的项目、删不是自己建的东西）仍先经用户授权。
 
 ## Git 提交约定
 
