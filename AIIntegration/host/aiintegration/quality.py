@@ -29,6 +29,7 @@ STATUS_QUALITY_BAD = -1000
 STATUS_QUALITY_CONFIG_ERROR = -1001
 STATUS_QUALITY_NOT_CONNECTED = -1002
 STATUS_QUALITY_OUT_OF_SERVICE = -1007
+STATUS_QUALITY_OFF_SCHEDULE = 9011        # 2027-01-01 AICloud 告知,daqgate 新增;vendor 的契约还没有
 STATUS_QUALITY_MODEL_NOT_LOADED = -1034   # 2026-09-13 新增,见下方映射处的由来
 
 # ── 入向：哪些码算「这笔输入可信」────────────────────────────────────────
@@ -56,6 +57,13 @@ class Quality(enum.Enum):
 
     NO_INPUT = "no_input"
     """拿不到输入（上游断流 / 该时段无数据）。"""
+
+    OFF_SCHEDULE = "off_schedule"
+    """输入点**按计划停采**（网关按时间表采集，停采时写一条 9011，之后到恢复前没有新样本）。
+
+    ★与 `NO_INPUT` 分开：那是断流，要去查采集链路；这是计划内的，什么都不用查。
+      由骨架判（`offschedule`），模块不必认得 —— 这一拍不推理，也不动跨帧状态。
+    """
 
     MODEL_NOT_LOADED = "model_not_loaded"
     """该域没有可用模型（没训练过 / 工件加载失败）。"""
@@ -136,6 +144,8 @@ _TO_STATUS: dict[Quality, int] = {
     Quality.OK: STATUS_OK,
     # 上游断流 —— 语义与既有码逐字对上。
     Quality.NO_INPUT: STATUS_QUALITY_NOT_CONNECTED,
+    # 按计划停采 —— 与输入点上的码相同。
+    Quality.OFF_SCHEDULE: STATUS_QUALITY_OFF_SCHEDULE,
     # 模型/基线未加载 —— **专用码**（daqgate 2026-09-13 应 H-233 新增，D-231 取甲）。
     # ★由来：此前落 -1007(QualityOutofService)，而那个码已被占了两次 ——
     #   historystore 用它做「采集中断锚点」（读路径契约还带着行为约定"断线，别连过去"）、
@@ -178,6 +188,7 @@ _DISPLAY: dict[Quality, str] = {
     Quality.OK: "正常",
     Quality.INPUT_BAD: "输入坏值",
     Quality.NO_INPUT: "无输入",
+    Quality.OFF_SCHEDULE: "不在采集时段",
     Quality.MODEL_NOT_LOADED: "未启用模型/基线",
     Quality.CONFIG_INCOMPLETE: "配置不全",
     Quality.INSUFFICIENT_SAMPLES: "样本不足",
@@ -189,6 +200,7 @@ _HINT: dict[Quality, str] = {
     Quality.OK: "",
     Quality.INPUT_BAD: "采集链路 / 传感器",
     Quality.NO_INPUT: "采集链路（该时段无数据或上游断流）",
+    Quality.OFF_SCHEDULE: "不用查：采集按计划停着，到点自动恢复",
     Quality.MODEL_NOT_LOADED: "工件页启用模型，或先采基线",
     Quality.CONFIG_INCOMPLETE: "配置界面：必填参数或采集点没配齐",
     Quality.INSUFFICIENT_SAMPLES: "取数节拍与窗长",

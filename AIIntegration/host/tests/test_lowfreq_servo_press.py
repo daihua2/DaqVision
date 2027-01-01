@@ -180,6 +180,19 @@ class TestServoLow(Base):
         self.assertEqual({f.key for f in outs[-1]}, {"status", "evidence", "mode", "sample_interval"})
         self.assertEqual(self.last(outs)["status"].value, "stopped")
 
+    def test_停采一夜再恢复_那段不算没动静(self):
+        """停采 10 小时，恢复后设备先停着：不能说「扭矩约 10 小时没有变化」；真停满了照样判停机。"""
+        art = self.train(pick(servo(8), *self.TWO))
+        run = pick(servo(1), *self.TWO)
+        back = 11 * 3600
+        idle = pick(servo(1, idle=True, start=back), *self.TWO)
+        outs = self.run_all({r: run[r] + idle[r] for r in run}, art=art)
+        st = [next(f for f in fs if f.key == "status").value for fs in outs[back // 60:]]
+        self.assertNotIn("stopped", st[:28])
+        self.assertEqual(st[-1], "stopped")
+        said = json.loads(self.last(outs)["evidence"].value)["说明"]
+        self.assertIn("约 1.0 小时", said)
+
     def test_没基线_间隔变太多_都说清不判(self):
         got = self.last(self.run_all(pick(servo(.2), *self.TWO)))
         self.assertIs(got["status"].quality, Quality.MODEL_NOT_LOADED)
@@ -324,6 +337,17 @@ class TestPressLow(Base):
             pts += [(end + 2 * (i + 1), pts[-1][1]) for i in range(int(2.2 * 1800))]
         outs = self.run_all(s, art=art)
         self.assertEqual(self.last(outs)["status"].value, "stopped")
+
+    def test_停采一夜再恢复_那段不算没压(self):
+        art = self.train(presses(200))
+        s = presses(20)
+        back = s["force"][-1][0] + 10 * 3600
+        for r, pts in s.items():
+            pts += [(back + 2 * i, pts[-1][1]) for i in range(int(2.2 * 1800))]
+        outs = self.run_all(s, art=art)
+        st = [next(f for f in fs if f.key == "status").value for fs in outs[int(back // 60) + 1:]]
+        self.assertNotIn("stopped", st[:110])
+        self.assertEqual(st[-1], "stopped")
 
     def test_没接最终值_没基线_次数不够_都说清(self):
         s = presses(5)

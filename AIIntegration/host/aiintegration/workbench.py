@@ -204,6 +204,24 @@ CREATE TABLE IF NOT EXISTS last_tick (
     PRIMARY KEY (domain, binding)
 );
 
+-- 还没写进实时库的停机补算（`catchup`）：服务重启后接着做。`items_json` 空 = 还没算（重启后重算）。
+CREATE TABLE IF NOT EXISTS backfill_jobs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain       TEXT    NOT NULL,
+    binding      TEXT    NOT NULL,
+    first_us     INTEGER NOT NULL,
+    last_us      INTEGER NOT NULL,
+    interval_sec REAL    NOT NULL,
+    items_json   TEXT
+);
+
+-- 各输入点（实时库全局 id）最近一次看到的是不是「不在采集时段」（`offschedule`）。
+CREATE TABLE IF NOT EXISTS point_off (
+    gid         INTEGER PRIMARY KEY,
+    t_us        INTEGER NOT NULL,
+    off         INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS domain_state (
     domain      TEXT    NOT NULL,
     binding     TEXT    NOT NULL,
@@ -1091,6 +1109,7 @@ class Workbench:
             cur = self._conn.execute(
                 "DELETE FROM domain_state WHERE domain=? AND binding=?", (domain, binding))
             self._conn.execute("DELETE FROM last_tick WHERE domain=? AND binding=?", (domain, binding))
+            self._conn.execute("DELETE FROM backfill_jobs WHERE domain=? AND binding=?", (domain, binding))
             self._conn.commit()
         return cur.rowcount > 0
 
@@ -1112,6 +1131,45 @@ class Workbench:
     def clear_last_tick(self, domain: str, binding: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM last_tick WHERE domain=? AND binding=?", (domain, binding))
+            self._conn.commit()
+
+    # ── 没写完的停机补算 ──────────────────────────────────────────────────
+    def put_backfill(self, domain: str, binding: str, first: datetime, last: datetime,
+                     interval_sec: float, items: "list | None") -> int:
+        """存一笔，回 id。`items` = 算好待写的 `[[localId, 结论名, 值, 质量, 时刻微秒], …]`；None = 还没算。"""
+        blob = None if items is None else json.dumps(items, ensure_ascii=False, allow_nan=False)
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO backfill_jobs(domain,binding,first_us,last_us,interval_sec,items_json) VALUES(?,?,?,?,?,?)",
+                (domain, binding, round(first.timestamp() * 1e6), round(last.timestamp() * 1e6), interval_sec, blob))
+            self._conn.commit()
+        return int(cur.lastrowid)
+
+    def list_backfill(self) -> "list[tuple]":
+        """`(id, domain, binding, first, last, interval_sec, items | None)`，按存入先后。"""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM backfill_jobs ORDER BY id").fetchall()
+        at = lambda us: datetime.fromtimestamp(us / 1e6, tz=timezone.utc)      # noqa: E731
+        return [(r["id"], r["domain"], r["binding"], at(r["first_us"]), at(r["last_us"]), r["interval_sec"],
+                 None if r["items_json"] is None else json.loads(r["items_json"])) for r in rows]
+
+    def drop_backfill(self, ids: "list[int]") -> None:
+        with self._lock:
+            self._conn.executemany("DELETE FROM backfill_jobs WHERE id=?", [(i,) for i in ids])
+            self._conn.commit()
+
+    # ── 输入点是否在采集时段 ──────────────────────────────────────────────
+    def get_point_off(self) -> "dict[int, tuple[datetime, bool]]":
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM point_off").fetchall()
+        return {r["gid"]: (datetime.fromtimestamp(r["t_us"] / 1e6, tz=timezone.utc), bool(r["off"])) for r in rows}
+
+    def put_point_off(self, gid: int, t: datetime, off: bool) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO point_off(gid,t_us,off) VALUES(?,?,?)"
+                " ON CONFLICT(gid) DO UPDATE SET t_us=excluded.t_us, off=excluded.off",
+                (gid, round(t.timestamp() * 1e6), int(off)))
             self._conn.commit()
 
     # ── 自检用 ────────────────────────────────────────────────────────────

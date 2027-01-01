@@ -168,6 +168,16 @@ class RobotTest(unittest.TestCase):
         self.assertIsNone(last["temp_dev"].value)
         self.assertEqual(d["axes"]["A1"]["b"], 0)
 
+    def test_off_overnight_is_not_idle(self):
+        """停采 10 小时再恢复，机器人先停着：不能说「约 10 小时没有动」；真停满半小时照样判停机。"""
+        robot, states = Robot(), MemStates()
+        self.go(1, robot=robot, states=states)
+        robot.s += 36000
+        seen, last, _ = self.go(0.75, robot=robot, states=states, park=True)
+        self.assertNotIn("stopped", seen[:25])
+        self.assertEqual(seen[-1], "stopped")
+        self.assertIn("约 0.", json.loads(last["evidence"].value)["说明"])
+
     def test_kelvin_and_missing_roles(self):
         _s, last, d = self.go(5, kelvin=True)
         self.assertEqual(last["status"].value, "normal")

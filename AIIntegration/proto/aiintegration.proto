@@ -137,7 +137,7 @@ message InfoReply {
 }
 
 // 一个质量码的自述。★`is_fault` 那一位是本表存在的理由 ——
-// `no_input`（没取到数）与 `model_not_loaded`（没启用模型/基线）**不是设备故障**，
+// `no_input`（没取到数）、`off_schedule`（按计划停采，1.22）与 `model_not_loaded`（没启用模型/基线）**不是设备故障**，
 // 混成"异常"会让现场去查设备，而实际要查的是采集链路或工件页。
 message QualityCodeInfo {
   string code     = 1;   // 如 no_input。与结论点上带的码逐字一致

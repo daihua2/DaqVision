@@ -314,7 +314,7 @@ class ServoHealth(Domain):
     display = "伺服故障预测模型"
     #: 1.1.0（2026-12-23，AICloud docs/31A）：加「检测状态」、标主要结论、导入时必须声明归一化
     #: 2.0.0（2026-12-26，docs/31A §6）：加低频算法与自动选择；高频模型那条路不变
-    version = "2.0.0"
+    version = "2.0.1"
 
     def __init__(self) -> None:
         # 工件 id → 已校验的模型。工件只增不改，同一个 id 就是同一个模型，不必每拍重建会话。
@@ -472,14 +472,16 @@ class ServoHealth(Domain):
         recent = list(state.get("recent", []))
         feat = _features(series)
         last_t = max(p[-1][0] for p in series.values() if p)
+        lf.add_blind(state, last_t, IDLE_SEC)
         if feat is not None and feat["range"] >= base["active_range"] and (not recent or last_t > recent[-1]["t"]):
             recent = (recent + [{"t": last_t, **feat["values"]}])[-EVAL_FRAMES:]
+            state.pop("blind", None)
         state["recent"] = recent
         ft = datetime.fromtimestamp(last_t, timezone.utc)
 
         window = (frame.t_end - frame.t_start).total_seconds()
         since = state.setdefault("since", last_t)
-        idle = last_t - (recent[-1]["t"] if recent else since)
+        idle = last_t - (recent[-1]["t"] if recent else since) - state.get("blind", 0.0)
         if idle >= max(IDLE_SEC, 3 * window):
             return [Finding(key="status", value=STATUS_STOPPED, quality=Quality.OK, t=ft),
                     Finding(key="evidence", value=json.dumps(

@@ -199,7 +199,7 @@ class TestInfoAndHealth(unittest.TestCase):
     def test_GetInfo_同一台(self):
         from aiintegration.apiproto import aiintegration_pb2 as pb
         r = self._svc(_client(FakeHs())).GetInfo(pb.InfoRequest(), None)
-        self.assertEqual(r.proto_version, "1.21")
+        self.assertEqual(r.proto_version, "1.22")
         self.assertEqual((r.irtdb_read_addr, r.irtdb_write_addr, r.irtdb_instance_id, r.irtdb_problem),
                          (READ, WRITE, "inst-A", ""))
 

@@ -31,7 +31,7 @@ from . import structbind
 logger = logging.getLogger(__name__)
 
 SERVICE = "aiintegration.AIIntegrationService"
-PROTO_VERSION = "1.21"
+PROTO_VERSION = "1.22"
 
 
 def _ts(dt: datetime) -> object:

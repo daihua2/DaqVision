@@ -11,6 +11,7 @@
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -81,7 +82,7 @@ class _Hs:
 
 class _Fetch:
     def __init__(self, hs):
-        self.hs, self.empty, self.fail_at, self.n = hs, set(), None, 5
+        self.hs, self.empty, self.fail_at, self.n, self.full = hs, set(), None, 5, True
 
     def fetch(self, b, end, artifacts=None):
         self.hs._chk()
@@ -92,9 +93,9 @@ class _Fetch:
         return Frame(domain=b.domain, binding=b.binding, t_start=end - MIN, t_end=end,
                      channels={"x": smp}, artifacts=dict(artifacts or {}))
 
-    def count(self, b, start, end):
+    def count(self, b, start, end, step):
         self.hs._chk()
-        return self.n
+        return self.n, self.full
 
 
 class _Clock:
@@ -198,7 +199,7 @@ class TestMath(unittest.TestCase):
 class TestCount(unittest.TestCase):
     def test_request_and_sum(self):
         """整点一格、结构点按字段（线上第 4 格）；同一个点只数一次；多段的计数相加。"""
-        got = {}
+        got, counts = {}, [(0, 3), (0, 4.0)]
 
         class C:
             _read_channel = staticmethod(lambda: None)
@@ -207,13 +208,21 @@ class TestCount(unittest.TestCase):
             def _unary(ch, method, req, cls, timeout=0):
                 got["req"] = req.SerializeToString()
                 res = cls()
-                for n in (3, 4.0):
-                    res.VQTs.add().VQTs.add().R8 = n
+                for at, n in counts:
+                    v = res.VQTs.add().VQTs.add(R8=n)
+                    v.TimStampUtc.FromDatetime(T0 + timedelta(seconds=at))
                 res.VQTs.add().VQTs.add().NullValue = True
                 return res
 
         b = Binding(domain="d", binding="b", roles={"a": 5, "x": 9, "y": 9}, fields={"x": "RmsX", "y": "RmsY"})
-        self.assertEqual(Fetcher(C()).count(b, T0, T0 + MIN), 7)
+        self.assertEqual(Fetcher(C()).count(b, T0, T0 + MIN, 60), (7, True))
+        self.assertEqual(Fetcher(C()).count(b, T0, T0 + MIN, 20), (7, False))      # 三段只有一段有
+        counts[:] = [(0, 3), (20, 1), (40, 0)]
+        self.assertFalse(Fetcher(C()).count(b, T0, T0 + MIN, 20)[1])               # 回 0 的段是空的
+        counts[2] = (40, 2)
+        self.assertTrue(Fetcher(C()).count(b, T0, T0 + MIN, 20)[1])
+        counts[:] = [(0, 3), (0, 4.0)]
+        Fetcher(C()).count(b, T0, T0 + MIN, 60)
         self.assertIn(b"\x12\x02\x08\x05", got["req"])
         self.assertIn(b"\x12\x08\x08\x09\x22\x04RmsX", got["req"])
         self.assertNotIn(b"RmsY", got["req"])
@@ -272,8 +281,127 @@ class TestStateless(Base):
         self.assertEqual(self.s._catchup.pending, 0)
 
 
+class TestSettled(Base):
+    """空档两头有几条样本、中间是空的：不能当成补齐了（2026-12-31 现场三次停机因此漏补）。"""
+
+    def settle(self, max_wait, upto):
+        j = catchup._Job(self.b, Gap(T0, T0 + 9 * MIN), "", born=time.monotonic())
+        base = j.born
+        for s in range(0, upto, 10):
+            with mock.patch.object(catchup.time, "monotonic", lambda: base + s):
+                if self.s._catchup._settled(j, max_wait):
+                    return s
+        return None
+
+    def test_full_is_quick(self):
+        self.assertEqual(self.settle(600, 700), 20)
+
+    def test_holes_wait(self):
+        self.fetch.full = False
+        self.assertEqual(self.settle(600, 700), catchup.EMPTY_WAIT_SEC)
+
+    def test_still_arriving(self):
+        self.fetch.full = False
+        n = iter(range(1000))
+        self.fetch.count = lambda *a: (next(n), False)
+        self.assertEqual(self.settle(catchup.HOLD_MAX_WAIT_SEC, 700), catchup.HOLD_MAX_WAIT_SEC)
+
+
+class TestRecheck(Base):
+    def lag(self):
+        self.tick(self.s, T0)
+        self.s._lapsed.add(("press", "P1"))
+        self.fetch.empty = {T0 + 2 * MIN, T0 + 3 * MIN}
+        self.tick(self.s, T0 + 5 * MIN)
+        self.now = time.monotonic()
+        for _ in range(4):
+            self.now += 20
+            self.s._catchup.step(self.now)
+        self.assertEqual([t for t, _ in self.hs.filled], [T0 + MIN, T0 + 4 * MIN])
+
+    def test_late_data_filled(self):
+        self.lag()
+        self.fetch.empty, self.fetch.n = set(), 9
+        self.fetch.fail_at = T0 + 3 * MIN               # 补到一半又断：下次仍要把这两拍都补上
+        self.drain(self.s)
+        self.assertEqual([t for t, _ in self.hs.filled], [T0 + i * MIN for i in (1, 4, 2, 3)])
+        self.assertEqual(self.wb.list_backfill(), [])
+
+    def test_no_new_data_no_recompute(self):
+        self.lag()
+        with mock.patch.object(self.s._catchup, "_compute") as c:
+            self.drain(self.s)
+        c.assert_not_called()
+
+
+class TestRestart(Base):
+    """补算没写完就停了服务：重启后接着做（以前只在内存里，停了就没了）。"""
+
+    def test_stateless(self):
+        self.bind.put(self.b)
+        self.tick(self.s, T0)
+        self.s._lapsed.add(("press", "P1"))
+        self.tick(self.s, T0 + 4 * MIN)
+        s2 = self.new()
+        s2._catchup.restore(self.bind.get)
+        self.drain(s2)
+        self.assertEqual([t for t, _ in self.hs.filled], [T0 + i * MIN for i in (1, 2, 3)])
+        self.assertEqual(self.wb.list_backfill(), [])
+
+    def test_interval_changed(self):
+        """重启前换了节拍：仍按当时的节拍补，不然对不上漏的那几拍。"""
+        self.bind.put(self.b)
+        self.s._catchup.submit(self.b, Gap(T0 + MIN, T0 + 3 * MIN))
+        self.bind.put(replace(self.b, interval_sec=90, window_sec=90))
+        s2 = self.new()
+        s2._catchup.restore(self.bind.get)
+        self.drain(s2)
+        self.assertEqual([t for t, _ in self.hs.filled], [T0 + i * MIN for i in (1, 2, 3)])
+
+    def test_gone_binding_dropped(self):
+        self.s._catchup.submit(self.b, Gap(T0, T0 + MIN))
+        s2 = self.new()
+        s2._catchup.restore(self.bind.get)
+        self.assertEqual((s2._catchup.pending, self.wb.list_backfill()), (0, []))
+
+    def test_start_restores(self):
+        with mock.patch.object(CatchUp, "restore") as r, mock.patch.object(Scheduler, "sync"):
+            self.s.start()
+        r.assert_called_once()
+
+    def test_delete_binding_clears(self):
+        self.s._catchup.submit(self.b, Gap(T0, T0 + MIN))
+        self.wb.clear_domain_state("press", "P1")
+        self.assertEqual(self.wb.list_backfill(), [])
+
+
 class TestStateful(Base):
     stateful = True
+
+    def test_restart_before_write(self):
+        """算完、还没写就停服务：重启后写进去，且不重算（状态不多计）。"""
+        self.bind.put(self.b)
+        self.tick(self.s, T0)
+        self.s._lapsed.add(("press", "P1"))
+        self.tick(self.s, T0 + 4 * MIN)
+        self.assertEqual(self.hs.filled, [])
+        s2 = self.new()
+        s2._catchup.restore(self.bind.get)
+        self.tick(s2, T0 + 5 * MIN)
+        self.drain(s2)
+        self.assertEqual(self.all(), [(T0 + i * MIN, i + 1) for i in range(6)])
+        self.assertEqual(self.wb.list_backfill(), [])
+
+    def test_saved_before_marked(self):
+        """先存结论、再记这一拍算过。"""
+        self.tick(self.s, T0)
+        self.s._lapsed.add(("press", "P1"))
+        seen = []
+        put = self.wb.put_backfill
+        with mock.patch.object(self.wb, "put_backfill", lambda *a: (seen.append(("存", a[3])), put(*a))[1]), \
+                mock.patch.object(self.s, "_mark_tick", lambda b, t: seen.append(("记", t))):
+            self.tick(self.s, T0 + 3 * MIN)
+        self.assertEqual(seen[:4], [("存", T0 + MIN), ("记", T0 + MIN), ("存", T0 + 2 * MIN), ("记", T0 + 2 * MIN)])
 
     def all(self):
         return sorted(self.hs.live + self.hs.filled)

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
@@ -142,21 +143,24 @@ class Fetcher:
                      # 当输入，就成了模型喂自己，漂了也看不出来）。
                      artifacts=dict(artifacts or {}))
 
-    def count(self, b: Binding, start: datetime, end: datetime) -> int:
-        """各路输入在 `[start, end]` 里一共有多少个样本（停机补算判网关补传到齐没有）。
+    def count(self, b: Binding, start: datetime, end: datetime, step_sec: float) -> tuple[int, bool]:
+        """各路输入在 `[start, end]` 里一共有多少个样本、按 `step_sec` 分段是不是**每段都有**（停机补算判补齐用）。
+
+        ★只看总数不够：空档两头常有几条样本，总数大于 0 而中间一条都没有。起点往前挪到整段上。
 
         结构值点按字段数：整条的计数实时库不答（契约 `HisDataPointReq.field`）。
         """
         req = hs.HisDataQueryReq()
         req.hisReq.method = hs.kCount
-        req.hisReq.begTime.FromDatetime(start)
+        parts = max(1, math.ceil((end - start).total_seconds() / step_sec - 1e-9))
+        req.hisReq.begTime.FromDatetime(end - timedelta(seconds=parts * step_sec))
         req.hisReq.endTime.FromDatetime(end)
-        req.hisReq.intervalSeconds = max(1.0, (end - start).total_seconds())
+        req.hisReq.intervalSeconds = step_sec
         seen: dict[int, str] = {}
         for role, gid in b.roles.items():
             seen.setdefault(gid, b.fields.get(role, ""))
         if not seen:
-            return 0
+            return 0, False
         for gid, name in seen.items():
             pt = req.pointsReq.add(id=gid)
             if name:
@@ -166,14 +170,15 @@ class Fetcher:
                 pt.MergeFromString(b"\x22" + _varint(len(raw)) + raw)
         res = self._client._unary(              # noqa: SLF001
             self._client._read_channel(), "QueryHistory", req, hs.VQTArrayRes, timeout=30.0)
-        total = 0
+        total, hit = 0, set()
         for arr in res.VQTs:
             for v in arr.VQTs:
                 which = v.WhichOneof("Value")
                 n = getattr(v, which) if which else 0
                 if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0:
                     total += int(n)
-        return total
+                    hit.add(v.TimStampUtc.ToNanoseconds())      # 时刻是段的起点，几路落在同一段只算一段
+        return total, len(hit) >= parts
 
     # ── 逐条 ──────────────────────────────────────────────────────────────
     def _scalar(self, b: Binding, role: str, v: daq.VQT) -> Sample:

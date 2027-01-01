@@ -51,6 +51,18 @@ def good_values(samples: Iterable[Sample]) -> list[tuple[float, float]]:
     return out
 
 
+def add_blind(state: dict, last_t: float, longest: float) -> None:
+    """断数（停采、断线）满 `longest` 秒的那几段累计进 `state["blind"]`，算「多久没动静」时扣掉。
+
+    ★不扣的话，停采一夜再恢复，头几拍会说「扭矩约 10 小时没有变化，按停机处理」—— 那段其实没人看着。
+    ★只扣长的：短的单靠自己撑不到停机门槛，而不变的值本来就存得稀。有了动静由调用方清掉。
+    """
+    gap = last_t - state.get("seen", last_t)
+    state["seen"] = last_t
+    if gap >= longest:
+        state["blind"] = state.get("blind", 0.0) + gap
+
+
 def sample_interval(series: Iterable[Sequence[tuple[float, float]]]) -> float | None:
     """这一帧的采集间隔（秒）：各路相邻样本间隔的中位数，取**最快**的一路。样本不够测不出时回 None。
 

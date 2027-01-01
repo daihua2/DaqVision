@@ -272,7 +272,7 @@ class PressHealth(Domain):
     former_keys = ("press_health",)  # 2026-12-26 改名；存量数据由服务启动时就地改过来（domainrename）
     display = "压装机故障预测模型"
     #: 2.0.0（2026-12-26，docs/31A §6）：加低频算法与自动选择；高频模型那条路不变
-    version = "2.0.0"
+    version = "2.0.1"
     _CODED = ("status", "verdict", "probability")
 
     def __init__(self) -> None:
@@ -404,13 +404,17 @@ class PressHealth(Domain):
             groups = _parse_baseline(art.blob)["groups"]
         except Exception as exc:  # noqa: BLE001
             return self._none_low(t, Quality.MODEL_NOT_LOADED, f"启用的基线用不了：{exc}"), state
+        lf.add_blind(state, last_t, IDLE_SEC)
         if state.get("baseline") != art.id:
             state.update(baseline=art.id, count=0, days=[], since=last_t)
+            state.pop("blind", None)
         state["count"] = int(state.get("count", 0)) + len(fresh)
 
         ft = datetime.fromtimestamp(last_t, timezone.utc)
         presses = state["presses"]
-        idle = last_t - (presses[-1][0] if presses else state.get("since", last_t))
+        if fresh:
+            state.pop("blind", None)
+        idle = last_t - (presses[-1][0] if presses else state.get("since", last_t)) - state.get("blind", 0.0)
         if idle >= max(IDLE_SEC, 3 * (frame.t_end - frame.t_start).total_seconds()):
             return [Finding(key="status", value=STATUS_STOPPED, quality=Quality.OK, t=ft),
                     Finding(key="evidence", value=json.dumps({"说明": f"约 {idle / 3600:.1f} 小时没有新的压装，按停机处理"}, ensure_ascii=False),

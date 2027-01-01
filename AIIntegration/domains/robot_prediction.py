@@ -100,7 +100,7 @@ QUANTITIES = (
 class RobotHealth(Domain):
     key = "robot_prediction"
     display = "机器人故障预测模型"
-    version = "1.0.0"
+    version = "1.0.1"
 
     def capabilities(self) -> set[str]:
         return {"infer", "artifact", "train"}
@@ -307,6 +307,8 @@ def _advance(state: dict, feats, last_t: float, window: float) -> float:
     dt = min(gap, GAP_SEC)
     axes = state.setdefault("axes", {})
     state.setdefault("moved", last_t)
+    if prev and gap > GAP_SEC:
+        state["moved"] += gap       # 断数（停采、断线）那段没人看着，不算「没有动」
     for i, f in feats.items():
         if f["speed"] is None:
             continue

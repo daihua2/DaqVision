@@ -31,7 +31,9 @@ from .domains import LoadedDomain
 from .fetch import Fetcher
 from .hsclient import HsClient, SnapshotExtras, build_status_alarm
 from .pointmap import PointMap, PointRow, default_point_name
-from .runner import has_any_sample, run_domain
+from .offschedule import OffSchedule
+from .quality import Quality
+from .runner import RunResult, anchor_all, has_any_sample, run_domain
 from .types import ROLE_STATUS, Finding
 
 logger = logging.getLogger(__name__)
@@ -122,7 +124,8 @@ class Scheduler:
         #   那是忙不过来，再补只会更忙。
         self._lapsed: set[tuple[str, str]] = set()
         self._catchup = catchup.CatchUp(client=client, fetcher=fetcher, compute=self._compute_missed,
-                                        stop=self._stop)
+                                        stop=self._stop, store=states)
+        self._off = OffSchedule(states)
         self._sync_lock = threading.Lock()
         # ★「写路径断而复连 ⇒ 必须重推全量快照」的标志（AICloud C-27）。
         #   由来：实时库 1.9.437→1.9.438 升级重启后，12 个结论点的**点定义**从实体流里没了
@@ -268,8 +271,8 @@ class Scheduler:
             if getattr(loaded.declaration, "stateful", False) and self._states is not None \
                     and self._catchup.known_supported:
                 # ★状态已经算进这一拍了，重来就会多计：结论留着等实时库回来再写，节拍照样往前走。
-                self._mark_tick(b, tick)
                 self._catchup.write_later(b, items, catchup.Gap(tick, tick))
+                self._mark_tick(b, tick)
             raise
         self._mark_tick(b, tick)
         return findings
@@ -283,9 +286,12 @@ class Scheduler:
             return None, []
         end = tick - timedelta(seconds=STRUCT_RIGHT_MARGIN_SEC) if b.field_roles else tick
         frame = self._fetcher.fetch(b, end, artifacts=arts)    # hs 不可用会抛，调用方按退避处置
-        if missed and not has_any_sample(frame):
+        off = self._off.check(b, frame)
+        if missed and not off and not has_any_sample(frame):
             return None, []
-        result = run_domain(loaded, frame, states=self._states)
+        # ★按计划停采：不推理（模块只会说成断流或坏值），也不动跨帧状态。
+        result = (RunResult(anchor_all(loaded, frame, Quality.OFF_SCHEDULE), True) if off
+                  else run_domain(loaded, frame, states=self._states))
 
         items: list[tuple[int, Finding]] = []
         for f in result.findings:
@@ -526,6 +532,7 @@ class Scheduler:
             return alive
 
     def start(self) -> None:
+        self._catchup.restore(self._bindings.get)
         self.sync()
 
     def stop(self, timeout: float = 5.0) -> None:
