@@ -146,6 +146,7 @@ class Fetcher:
 
         channels: dict[str, Sequence[Sample]] = {}
         empty_roles: list[str] = []
+        ignored: dict[str, int] = {}
         decoded: dict[int, list[StructSample | str]] = {}
         field_roles = set(b.field_roles)
         for role, gid in b.roles.items():
@@ -161,7 +162,16 @@ class Fetcher:
                     decoded[gid] = [self._decode(v) for v in vqts]
                 channels[role] = [self._field(b, role, v, d)
                                   for v, d in zip(vqts, decoded[gid])]
-            channels[role] = drop_marks(channels[role], start, end_time)
+            kept = drop_marks(channels[role], start, end_time)
+            if len(kept) < len(channels[role]):
+                ignored[role] = len(channels[role]) - len(kept)
+                channels[role] = kept
+
+        if ignored:
+            # 每拍都记：事后要查得到哪一拍的结论是忽略了标记算出来的。
+            logger.info("忽略中断标记：%s/%s 在 [%s, %s] 内 %d 路共 %d 条，两侧样本连续，按没断算",
+                        b.domain, b.binding, start.isoformat(), end_time.isoformat(),
+                        len(ignored), sum(ignored.values()))
 
         if empty_roles:
             # 每个周期都报，不做"只记一次"限流：取不到数是决定结论可信度的降级态。

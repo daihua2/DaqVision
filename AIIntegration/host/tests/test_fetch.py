@@ -142,6 +142,42 @@ class TestFetcher(unittest.TestCase):
         self.assertEqual(self.marked([], [5]), 1)                    # 一条样本都没有：不能变成「没数据」
         self.assertEqual(self.marked([1, 2], [1]), 1)                # 太少，说不准，按坏的算
 
+    def test_样本稀而不匀的点(self):
+        """值长时间不变，存下来的就稀。平时间隔按窗内实际样本的中位数算，不是采集周期。"""
+        sparse = [0, 55, 56, 118, 170, 236, 290, 352, 410, 474, 530, 595]       # 约一分钟一条
+        self.assertEqual(self.marked(sparse, [180, 190], window=600), 0)     # 落在正常的空当里
+        gap = [x for x in sparse if not 170 < x < 410]     # 55、56 挨着：取最小间隔会把正常空当都当成断
+        self.assertEqual(self.marked(gap, [170, 410], window=600), 2)        # 空了四分钟：真断
+        # 大多密、偶尔长时间不存：长空当里的标记说不准，按坏的算（和改之前一样，不放过）
+        self.assertEqual(self.marked([*range(30), *range(50, 61)], [30, 49]), 2)
+
+    def test_一窗多次短断(self):
+        """每次都不超过 2.5 倍：都按没断。每次最多差一条样本，不会越攒越多而看不出 —— 差两条就超了。"""
+        one = [x for x in range(61) if x not in (10, 30, 50)]
+        self.assertEqual(self.marked(one, [9, 11, 29, 31, 49, 51]), 0)
+        two = [x for x in range(61) if x not in (10, 11, 30, 31)]
+        self.assertEqual(self.marked(two, [9, 12, 29, 32]), 4)
+
+    def test_挨着停采标记(self):
+        """停采的 9011 不是中断标记：那一条留着，窗里照样有坏值。"""
+        vs = [mkvqt(101, T0 - timedelta(seconds=60 - x), r8=1.0) for x in range(30)]
+        vs += [mkvqt(101, T0 - timedelta(seconds=30), null=True, code=9011),
+               mkvqt(101, T0 - timedelta(seconds=30), null=True, code=-1007)]
+        got = Fetcher(FakeClient({101: vs})).fetch(self.bind(roles={"x_acc": 101}), T0).channels["x_acc"]
+        self.assertIn(9011, [s.status_code for s in got])
+
+    def test_忽略了要记日志(self):
+        vs = [mkvqt(101, T0 - timedelta(seconds=60 - x), r8=1.0) for x in range(61)]
+        ft = Fetcher(FakeClient({101: vs}))
+        with self.assertNoLogs("aiintegration.fetch", "INFO"):
+            ft.fetch(self.bind(roles={"x_acc": 101}), T0)
+        vs.insert(31, mkvqt(101, T0 - timedelta(seconds=30), null=True, code=-1007))
+        ft = Fetcher(FakeClient({101: vs}))
+        with self.assertLogs("aiintegration.fetch", "INFO") as log:
+            ft.fetch(self.bind(roles={"x_acc": 101}), T0)
+        self.assertIn("忽略中断标记：vib/dev1", log.output[0])
+        self.assertIn("1 路共 1 条", log.output[0])
+
     def test_别的坏值不动(self):
         vs = [mkvqt(101, T0 - timedelta(seconds=60 - x), r8=1.0) for x in range(61)]
         for code, null in ((-1002, True), (-1007, False), (9011, True)):

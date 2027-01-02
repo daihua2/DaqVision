@@ -368,6 +368,18 @@ class TestFetchFields(unittest.TestCase):
         s = self.f.fetch(fb({"x_vel": 9}, {"x_vel": "x"}), T0).channels["x_vel"][0]
         self.assertEqual((s.value, s.status_code), (None, -1007))
 
+    def test_按字段绑定_中断标记同样判断没断(self):
+        """结构值点的几路出自同一条值：没断就几路一起去掉标记，真断了几路一起留着。"""
+        for secs, left in ((range(1, 31), 0), ([x for x in range(1, 31) if not 10 < x < 20], 1)):
+            self.setUp()
+            for x in sorted(secs, reverse=True):
+                self.hs.put(9, T0 - timedelta(seconds=x), 3, 1, x=1.0, y=2.0, z=3.0)
+                if x == 20:
+                    self.hs.put(9, T0 - timedelta(seconds=x), null=True, code=-1007)
+            fr = self.f.fetch(fb({r: 9 for r in XYZ}, XYZ), T0)
+            for r in XYZ:
+                self.assertEqual(sum(s.status_code == -1007 for s in fr.channels[r]), left, r)
+
     def test_没接结构描述_落坏而不是崩(self):
         self.hs.put(9, T0 - timedelta(seconds=1), 3, 1, x=1.0, y=2.0, z=3.0)
         s = Fetcher(self.hs).fetch(fb({"x_vel": 9}, {"x_vel": "x"}), T0).channels["x_vel"][0]
