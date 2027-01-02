@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
@@ -30,7 +31,7 @@ from .bindings import Binding
 from .hsclient import HsClient
 from .hsproto import daqcontract_pb2 as daq
 from .hsproto import historystore_pb2 as hs
-from .quality import Quality
+from .quality import STATUS_QUALITY_OUT_OF_SERVICE, Quality
 from .structreg import StructRegistry, StructRegistryError
 from .types import Frame, Sample, StructSample
 
@@ -67,6 +68,41 @@ def _bad(v: daq.VQT) -> Sample:
     """这一条**有**，但这一路用不了 —— 值空、`INPUT_BAD`，时刻与原始码照搬（排查时看得到上游原样）。"""
     return Sample(t=v.TimStampUtc.ToDatetime().replace(tzinfo=timezone.utc), value=None,
                   quality=Quality.INPUT_BAD, status_code=int(v.Quality.Code))
+
+
+#: 中断标记两侧的样本隔多久以内算没断：平时采样间隔（窗内中位数）的几倍。
+MARK_GAP_RATIO = 2.5
+
+
+def is_mark(s: Sample) -> bool:
+    """实时库写的**中断标记**：空值 + `-1007`。它不是采来的数，是「这里可能断过」的记号。"""
+    return s.value is None and s.status_code == STATUS_QUALITY_OUT_OF_SERVICE
+
+
+def drop_marks(samples: Sequence[Sample], start: datetime, end: datetime) -> Sequence[Sample]:
+    """去掉**其实没断**的中断标记；真断了的原样留着。
+
+    实时库停了再起（或网关断线），每个点落一两条标记，可那段数据网关自己缓存着、事后补齐了。
+    留着它，要求整窗全好的模型会把好窗判坏（2027-01-02 换版：源数据一条不缺，仍有 33 条结论落坏）。
+    判据（`hs-20270102114500-2eb9`）：标记两侧最近的样本隔多久 —— 与平时差不多就是没断。
+    标记在窗口边上、那一侧没有样本的，量到窗口边为止：窗外断没断不归这一窗管。
+    """
+    real = [s for s in samples if not is_mark(s)]
+    if len(real) == len(samples) or len(real) < 3:      # 样本太少，说不出「平时」隔多久
+        return samples
+    steps = sorted((b.t - a.t).total_seconds() for a, b in zip(real, real[1:]))
+    limit = MARK_GAP_RATIO * steps[len(steps) // 2]
+    at = [s.t for s in real]
+
+    def whole(t: datetime) -> bool:
+        # ★按时刻量、不看排列：标记与停前最后一笔 / 起后第一笔时刻相同，谁排前面不一定。同刻有样本就两边各量各的
+        i, k = bisect_left(at, t), bisect_right(at, t)
+        before, after = at[i - 1] if i else start, at[k] if k < len(at) else end
+        if i == k:
+            return (after - before).total_seconds() <= limit
+        return max((t - before).total_seconds(), (after - t).total_seconds()) <= limit
+
+    return [s for s in samples if not (is_mark(s) and whole(s.t))]
 
 
 class Fetcher:
@@ -125,6 +161,7 @@ class Fetcher:
                     decoded[gid] = [self._decode(v) for v in vqts]
                 channels[role] = [self._field(b, role, v, d)
                                   for v, d in zip(vqts, decoded[gid])]
+            channels[role] = drop_marks(channels[role], start, end_time)
 
         if empty_roles:
             # 每个周期都报，不做"只记一次"限流：取不到数是决定结论可信度的降级态。

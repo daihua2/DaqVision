@@ -15,6 +15,7 @@ import threading
 from datetime import datetime
 
 from .bindings import Binding
+from .fetch import is_mark
 from .quality import STATUS_QUALITY_OFF_SCHEDULE
 from .types import Frame
 
@@ -48,8 +49,9 @@ class OffSchedule:
             gid = b.roles.get(role)
             if gid is None:
                 continue
-            if samples:
-                last = samples[-1]
+            # 中断标记不算数：停采期间实时库重启，它会落在 9011 后头，不能因此认成恢复了
+            last = next((s for s in reversed(samples) if not is_mark(s)), None)
+            if last is not None:
                 off = last.status_code == STATUS_QUALITY_OFF_SCHEDULE
                 self._see(gid, last.t, off)
                 states.append(off)

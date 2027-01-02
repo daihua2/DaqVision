@@ -109,6 +109,46 @@ class TestFetcher(unittest.TestCase):
         self.assertEqual(len(f.channels["x_acc"]), 2)
         self.assertIs(f.channels["x_acc"][1].quality, Quality.INPUT_BAD)
 
+    def marked(self, secs, marks, *, window=60.0, order=2):
+        """`secs` 秒处有好样本、`marks` 秒处有中断标记（都从窗口起点算），取一窗，回还剩几条标记。"""
+        beg = T0 - timedelta(seconds=window)
+        vs = [(x, 1, mkvqt(101, beg + timedelta(seconds=x), r8=1.0, code=5000)) for x in secs]
+        vs += [(x, order, mkvqt(101, beg + timedelta(seconds=x), null=True, code=-1007)) for x in marks]
+        c = FakeClient({101: [v for *_, v in sorted(vs, key=lambda z: z[:2])]})
+        got = Fetcher(c).fetch(self.bind(roles={"x_acc": 101}, window=window), T0).channels["x_acc"]
+        self.assertEqual(sum(s.value is not None for s in got), len(secs))      # 真样本一条不少
+        return sum(s.value is None for s in got)
+
+    def test_数据没断_中断标记不算坏值(self):
+        """实时库重启给每个点落两条标记，数据事后补齐了：不该把好窗判坏。"""
+        every = list(range(61))
+        self.assertEqual(self.marked(every, [22, 23]), 0)
+        self.assertEqual(self.marked(every, [22]), 0)                # 有的点只有一条
+        self.assertEqual(self.marked(every, [22, 23, 40, 41]), 0)    # 一窗里停了两次
+        self.assertEqual(self.marked([x for x in every if x != 23], [22, 24]), 0)    # 差一条，hs 实测常见
+
+    def test_数据真断了_中断标记留着(self):
+        every = list(range(61))
+        self.assertEqual(self.marked([x for x in every if not 22 < x < 32], [22, 32]), 2)
+        self.assertEqual(self.marked([x for x in every if not 22 < x < 32], [22, 32], order=0), 2)   # 标记排在同刻样本前头
+        # 一处真断、一处没断：只留真断的
+        self.assertEqual(self.marked([x for x in every if not 22 < x < 32], [22, 32, 50, 51]), 2)
+
+    def test_窗口边上的中断标记(self):
+        self.assertEqual(self.marked(range(61), [0]), 0)
+        self.assertEqual(self.marked(range(61), [60]), 0)
+        self.assertEqual(self.marked(range(41), [40]), 1)            # 断了还没恢复
+        self.assertEqual(self.marked(range(20, 61), [5]), 1)
+        self.assertEqual(self.marked([], [5]), 1)                    # 一条样本都没有：不能变成「没数据」
+        self.assertEqual(self.marked([1, 2], [1]), 1)                # 太少，说不准，按坏的算
+
+    def test_别的坏值不动(self):
+        vs = [mkvqt(101, T0 - timedelta(seconds=60 - x), r8=1.0) for x in range(61)]
+        for code, null in ((-1002, True), (-1007, False), (9011, True)):
+            vs[30] = mkvqt(101, T0 - timedelta(seconds=30), null=null, r8=1.0, code=code)
+            f = Fetcher(FakeClient({101: vs})).fetch(self.bind(roles={"x_acc": 101}), T0)
+            self.assertIs(f.channels["x_acc"][30].quality, Quality.INPUT_BAD, code)
+
     def test_取不到就空着而不是不给这一路(self):
         # 不在字典里 = 这一路没绑；在字典里但为空 = 绑了但这段没数据。两者含义不同。
         c = FakeClient({101: [mkvqt(101, T0, r8=1.0)]})

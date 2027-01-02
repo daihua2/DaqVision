@@ -23,7 +23,7 @@ OFF, GOOD, BROKEN = 9011, 5000, -1002
 
 
 def smp(sec, code, value=1.0):
-    v = daq.VQT(R8=value)
+    v = daq.VQT(NullValue=True) if value is None else daq.VQT(R8=value)
     v.TimStampUtc.FromDatetime(T0 + sec * SEC)
     v.Quality.Code = code
     return vqt_to_sample(v)
@@ -49,6 +49,15 @@ class TestCheck(unittest.TestCase):
     def test_only_mark(self):
         """窗里只剩 9011（标记时刻是进入停采那一刻时常见）：不报输入坏值。"""
         self.assertTrue(OffSchedule().check(self.B, self.frame(1, x=[smp(1, OFF)], y=[smp(1, OFF)])))
+
+    def test_outage_mark_during_off(self):
+        """停采期间实时库重启：9011 后头多一条中断标记，仍是停采。"""
+        o = OffSchedule()
+        ch = [smp(1, OFF), smp(1, -1007, None)]
+        self.assertTrue(o.check(self.B, self.frame(1, x=ch, y=ch)))
+        only = [smp(70, -1007, None)]
+        self.assertTrue(o.check(self.B, self.frame(2, x=only, y=only)))
+        self.assertTrue(o.check(self.B, self.frame(3, x=[], y=[])))
 
     def test_one_broken_is_not_off(self):
         o = OffSchedule()
